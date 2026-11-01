@@ -135,8 +135,9 @@ Execute the **8 Beats** from `skills/_shared/pedagogy.md`:
    - **Visual Dual-Coding (`RN-08`):** If `node.viz.affordance` is `"some"` or `"high"` (or the learner asks to visualize), invoke the appropriate visual subagent per `skills/_shared/visual-routing.md` (`mnemosyne-mermaid-maker`, `mnemosyne-svg-maker`, or `mnemosyne-artifact-smith`).
 5. **Beat 5 — SELF-EXPLAIN:** Ask the learner to explain *why the mechanism must hold* in their own words. If they state only the consequence, apply the **Terse-Production Move** once: *"And what is the exact mechanism that forces that?"*
 6. **Beat 6 — CONNECT:** Make the `requires`, `contrasts_with`, and `analogous_to` edges explicit.
-7. **Beat 7 — VERIFY (Cold Retrieval + Pre-Feedback Confidence + Claim-Check Stash):**
+7. **Beat 7 — VERIFY (Cold Retrieval + Think-Out-Loud Reasoning + Pre-Feedback Confidence + Claim-Check Stash):**
    - Serve the node's `probe` cold as open free-recall (or a fresh algorithmic variant for `procedure` nodes).
+   - Prompt the learner for both their **answer** and their **underlying causal thinking** (*"Why this answer? Whatever comes to mind"*).
    - Once the learner responds, **emit ZERO evaluative feedback** (`RN-05`). Immediately prompt for the **4-Band Pre-Feedback Confidence Picker (`1..4`)**:
      - `1` = Just guessing (~25%)
      - `2` = Half unsure (~50%)
@@ -154,6 +155,7 @@ Execute the **8 Beats** from `skills/_shared/pedagogy.md`:
        "probe": "<probe_served>",
        "rubric": ["<criterion_1>", "<criterion_2>"],
        "production": "<verbatim learner response>",
+       "thinking": "<learner's articulated causal rationale>",
        "produced": true,
        "confidence": 3,
        "hint_used": 0

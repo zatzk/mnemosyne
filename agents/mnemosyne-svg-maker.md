@@ -26,14 +26,16 @@ Read `skills/_shared/visual-routing.md` before authoring.
 
 ---
 
-## 2. The 3-Iteration Render-and-Inspect Verification Loop (`AC-VIZ-01`)
+## 2. The 3-Iteration Look-Before-Delivering Verification Loop (`AC-VIZ-01`)
+
+> **The Look-Before-Delivering Doctrine:** The single rule that matters is *verify by looking*. Nothing is registered in the Obsidian vault without having been rasterized and inspected.
 
 You may iterate at most **3 times** (`attempt = 1..3`):
 
 1. **Write Candidate SVG to `/tmp/viz-output.svg`:**
    - Always write your SVG output to `/tmp/viz-output.svg` using the `Write` tool.
-2. **Validate XML & Render Preview (Up to 3 Iterations):**
-   - Verify XML well-formedness and attempt PNG preview rendering via available local tools (`rsvg-convert`, `resvg`, `magick`/`convert`, or headless browser):
+2. **Rasterize to PNG Preview (Up to 3 Iterations):**
+   - Verify XML well-formedness and render PNG preview via available local tools (`rsvg-convert`, `resvg`, `magick`/`convert`, or headless Chrome):
      ```bash
      python3 -c 'import xml.etree.ElementTree as ET; ET.parse("/tmp/viz-output.svg")'
      if command -v rsvg-convert >/dev/null 2>&1; then
@@ -42,10 +44,17 @@ You may iterate at most **3 times** (`attempt = 1..3`):
        resvg /tmp/viz-output.svg /tmp/viz-preview.png
      elif command -v convert >/dev/null 2>&1; then
        convert /tmp/viz-output.svg /tmp/viz-preview.png
+     elif command -v google-chrome >/dev/null 2>&1; then
+       google-chrome --headless --screenshot=/tmp/viz-preview.png --window-size=1000,700 file:///tmp/viz-output.svg 2>/dev/null
+     elif command -v chromium >/dev/null 2>&1; then
+       chromium --headless --screenshot=/tmp/viz-preview.png --window-size=1000,700 file:///tmp/viz-output.svg 2>/dev/null
      fi
      ```
-   - **If `/tmp/viz-preview.png` is generated:** Read `/tmp/viz-preview.png` with `Read` and visually inspect every coordinate, angle, arrow tip, and text label for overlap or clipping.
-   - **If no rasterizer binary is installed on the host:** Perform a strict static geometry & bounding-box audit on `/tmp/viz-output.svg` (or if spatial correctness cannot be verified statically, return `RESULT: NONE` per RFC §2.3).
+   - **Audit Checklist on `/tmp/viz-preview.png`:** Read `/tmp/viz-preview.png` with `Read` and visually inspect:
+     - **Clipping:** Are text labels or arrow tips cut off at `viewBox` boundaries? (If yes, increase padding).
+     - **Collisions:** Do arrows pass through text or do labels overlap? (If yes, adjust coordinate anchors).
+     - **Contrast:** Does the figure include an explicit background or work on dark Obsidian themes?
+     - If any flaw is detected, modify coordinates in `/tmp/viz-output.svg` and re-rasterize.
 3. **Register Artifact in the Obsidian Vault (`99 - Meta/attachments/`):**
    - Once verified, register the SVG with the deterministic CLI engine:
      ```bash

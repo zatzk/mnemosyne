@@ -23,6 +23,7 @@ from datetime import date, datetime, timedelta, timezone
 from enum import Enum
 import hashlib
 import html
+import http.server
 import json
 import math
 import os
@@ -40,6 +41,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import webbrowser
 
 # ==============================================================================
 # SECTION 0 — DOMAIN EXCEPTIONS & VALUE OBJECTS
@@ -57,6 +59,7 @@ ALLOWED_STDLIB_IMPORTS: Tuple[str, ...] = (
     "enum",
     "hashlib",
     "html",
+    "http",
     "json",
     "math",
     "os",
@@ -72,6 +75,7 @@ ALLOWED_STDLIB_IMPORTS: Tuple[str, ...] = (
     "unicodedata",
     "urllib",
     "uuid",
+    "webbrowser",
 )
 
 FORBIDDEN_AST_CALLS: Tuple[str, ...] = (
@@ -219,6 +223,7 @@ class StashRecord:
     hint_used: int
     stash_sha256: str
     produced: bool = True
+    thinking: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -238,6 +243,7 @@ class StashRecord:
             "confidence": self.confidence,
             "hint_used": self.hint_used,
             "stash_sha256": self.stash_sha256,
+            "thinking": self.thinking,
         }
 
 
@@ -257,6 +263,7 @@ class AssessorEnvelope:
     production_clipped: bool
     confidence: Optional[int]
     produced: bool = True
+    thinking: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         # Strict zero-context whitelist: never includes FSRS state or conversation history
@@ -275,6 +282,7 @@ class AssessorEnvelope:
             "produced": self.produced,
             "production_clipped": self.production_clipped,
             "confidence": self.confidence,
+            "thinking": self.thinking,
         }
 
 
@@ -2436,6 +2444,13 @@ class StashEngine:
         rubric_tuple = tuple(str(x) for x in rubric_raw)
         sha256_hex = cls.compute_stash_sha256(claim, probe, prod, rubric_tuple)
 
+        raw_thinking = raw.get("thinking")
+        thinking: Optional[str] = None
+        if raw_thinking is not None and isinstance(raw_thinking, str):
+            t_str = raw_thinking.strip()
+            if t_str:
+                thinking = t_str[:PRODUCTION_MAX_CHARS]
+
         sid = raw.get("sid")
         if not isinstance(sid, str) or not sid.strip():
             ts_compact = captured_at.replace("-", "").replace(":", "")
@@ -2459,6 +2474,7 @@ class StashEngine:
             hint_used=hint_used,
             stash_sha256=sha256_hex,
             produced=produced,
+            thinking=thinking,
         )
 
     @classmethod
@@ -2483,6 +2499,8 @@ class StashEngine:
         ev_kind = str(d.get("event_kind") or d.get("kind") or "encode")
         n_kind = str(d.get("node_kind") or "concept")
         produced = bool(d["produced"]) if isinstance(d.get("produced"), bool) else bool(prod.strip())
+        thinking_val = d.get("thinking")
+        thinking = str(thinking_val).strip() if isinstance(thinking_val, str) and thinking_val.strip() else None
         return AssessorEnvelope(
             sid=str(d["sid"]),
             stash_sha256=stored_sha,
@@ -2498,6 +2516,7 @@ class StashEngine:
             production_clipped=bool(d.get("production_clipped", False)),
             confidence=d.get("confidence"),
             produced=produced,
+            thinking=thinking,
         )
 
 
@@ -3695,10 +3714,12 @@ class MDCompiler:
         mermaid_lines.append("```")
 
         total_n = len(nodes)
+        canvas_rel_link = f"[[{sanitized_topic}.canvas|Open Interactive Canvas (04 - Permanent/Visualizations/Canvases)]]"
         inner_moc = "\n\n".join([
             f"**Goal:** {cls.neutralize_markdown_injections(topic.get('goal') or '')}\n"
             f"**Domain:** `{topic.get('domain', 'General')}` | **Progress:** "
-            f"✅ `{mastered_count}` Mastered · 🔄 `{learning_count}` Learning/Due · 🔒 `{locked_count}` Locked (`{total_n}` total)",
+            f"✅ `{mastered_count}` Mastered · 🔄 `{learning_count}` Learning/Due · 🔒 `{locked_count}` Locked (`{total_n}` total)\n"
+            f"**Visual Topology:** {canvas_rel_link}",
             "## Epistemic Dependency Graph\n" + "\n".join(mermaid_lines),
             "## Curriculum Nodes\n" + "\n".join(table_lines),
         ])
@@ -3728,6 +3749,336 @@ class MDCompiler:
         )
         full_moc = f"{fm_str}{prefix}{_MANAGED_START}\n{inner_moc}\n{_MANAGED_END}{suffix}"
         return store.atomic_write_text(abs_moc, full_moc, require_in_vault=True)
+
+    @classmethod
+    def compile_topic_canvas(
+        cls,
+        store: StateStore,
+        topic: Dict[str, Any],
+        canvas_path_override: Optional[Path] = None,
+        dest_folder: str = "04 - Permanent/Visualizations/Canvases",
+    ) -> Path:
+        """
+        RFC-002: Generates an Obsidian-native .canvas file for a curriculum topic DAG.
+        Enables interactive visual graph traversal with node status badges, KaTeX formulas,
+        Unconditional Truth anchors, and multi-premise prerequisite edges directly in Obsidian.
+        Default destination: '04 - Permanent/Visualizations/Canvases/<Sanitized Topic>.canvas'.
+        """
+        slug = topic["slug"]
+        topic_title = topic.get("title") or slug
+        sanitized_topic = VaultGate.sanitize_title(topic_title)
+        rel_canvas = f"{dest_folder}/{sanitized_topic}.canvas"
+        abs_canvas = canvas_path_override or store.gate.validate_path(
+            store.gate.vault_root / rel_canvas,
+            mode="w",
+            require_in_vault=True,
+        )
+
+        nodes = [nd for nd in topic.get("nodes", []) if not nd.get("archived")]
+        today_str = current_date().isoformat()
+
+        node_map = {nd["id"]: nd for nd in nodes}
+        depths: Dict[str, int] = {}
+
+        def get_depth(nid: str, visited: Set[str]) -> int:
+            if nid in depths:
+                return depths[nid]
+            if nid in visited or nid not in node_map:
+                return 0
+            visited.add(nid)
+            reqs = node_map[nid].get("edges", {}).get("requires", [])
+            valid_reqs = [r for r in reqs if r in node_map]
+            if not valid_reqs:
+                d = 0
+            else:
+                d = 1 + max(get_depth(r, visited.copy()) for r in valid_reqs)
+            depths[nid] = d
+            return d
+
+        for nd in nodes:
+            get_depth(nd["id"], set())
+
+        levels: Dict[int, List[str]] = {}
+        for nd in nodes:
+            d = depths.get(nd["id"], 0)
+            levels.setdefault(d, []).append(nd["id"])
+
+        card_w = 400
+        card_h = 280
+        gap_x = 80
+        gap_y = 120
+
+        max_level_count = max(len(nids) for nids in levels.values()) if levels else 1
+        total_canvas_w = max_level_count * card_w + (max_level_count - 1) * gap_x
+
+        positions: Dict[str, Tuple[int, int]] = {}
+        for d in sorted(levels.keys()):
+            nids = levels[d]
+            count = len(nids)
+            level_w = count * card_w + (count - 1) * gap_x
+            start_x = (total_canvas_w - level_w) // 2
+            y = d * (card_h + gap_y)
+            for i, nid in enumerate(nids):
+                positions[nid] = (start_x + i * (card_w + gap_x), y)
+
+        canvas_nodes: List[Dict[str, Any]] = []
+        canvas_edges: List[Dict[str, Any]] = []
+
+        for nd in nodes:
+            nid = nd["id"]
+            pos = positions.get(nid, (0, 0))
+            state = nd.get("state", "new")
+            fsrs = FSRSState.from_dict(nd.get("fsrs"))
+            is_due = bool(fsrs.due and fsrs.due <= today_str)
+            obs_meta = nd.get("obsidian") or {}
+            obs_status = obs_meta.get("status")
+            s_disp = f"{fsrs.s:.1f}d" if fsrs.s is not None else "—"
+
+            if state == "review" and not is_due and (fsrs.reps > 0):
+                badge = "✅ Permanent"
+                color = "4"
+            elif obs_status == "fleeting" or state in ("learning", "relearning", "review") or (fsrs.reps > 0):
+                badge = "🔄 Due" if is_due else "🔄 Learning/Fleeting"
+                color = "2" if not is_due else "3"
+            else:
+                badge = "🔒 New/Locked"
+                color = "5" if not nd.get("edges", {}).get("requires") else "1"
+
+            node_title = VaultGate.sanitize_title(nd.get("title") or nid)
+            ut_text = nd.get("unconditional_truth") or nd.get("claim") or ""
+            md_text = nd.get("motivated_discovery") or ""
+            kind_str = nd.get("kind", "concept")
+
+            card_lines = [
+                f"### [[{node_title}|{nd.get('title') or nid}]]",
+                f"**Status:** {badge} (`S={s_disp}`)",
+                f"`Kind:` `{kind_str}`",
+                "",
+                "---",
+                "",
+                f"> **Unconditional Truth:**\n> {cls.neutralize_markdown_injections(ut_text)}",
+            ]
+            if md_text:
+                card_lines.append(f"\n*Motivated Discovery:*\n{cls.neutralize_markdown_injections(md_text)}")
+
+            canvas_nodes.append({
+                "id": f"node_{slug}_{nid}",
+                "type": "text",
+                "text": "\n".join(card_lines),
+                "x": pos[0],
+                "y": pos[1],
+                "width": card_w,
+                "height": card_h,
+                "color": color,
+            })
+
+        edge_idx = 1
+        for nd in nodes:
+            nid = nd["id"]
+            for req in nd.get("edges", {}).get("requires", []):
+                if req in node_map:
+                    canvas_edges.append({
+                        "id": f"edge_{slug}_{edge_idx}",
+                        "fromNode": f"node_{slug}_{req}",
+                        "fromSide": "bottom",
+                        "toNode": f"node_{slug}_{nid}",
+                        "toSide": "top",
+                        "label": "requires",
+                    })
+                    edge_idx += 1
+            for contrast in nd.get("edges", {}).get("contrasts_with", []):
+                if contrast in node_map and nid < contrast:
+                    canvas_edges.append({
+                        "id": f"edge_{slug}_contrast_{edge_idx}",
+                        "fromNode": f"node_{slug}_{nid}",
+                        "fromSide": "right",
+                        "toNode": f"node_{slug}_{contrast}",
+                        "toSide": "left",
+                        "label": "contrasts_with",
+                    })
+                    edge_idx += 1
+
+        if canvas_nodes:
+            min_x = min(n["x"] for n in canvas_nodes)
+            max_x = max(n["x"] + n["width"] for n in canvas_nodes)
+            min_y = min(n["y"] for n in canvas_nodes)
+            max_y = max(n["y"] + n["height"] for n in canvas_nodes)
+            margin = 60
+            domain_label = topic.get("domain") or "General"
+            canvas_nodes.insert(0, {
+                "id": f"group_{slug}",
+                "type": "group",
+                "label": f"{topic_title} ({domain_label})",
+                "x": min_x - margin,
+                "y": min_y - margin,
+                "width": (max_x - min_x) + 2 * margin,
+                "height": (max_y - min_y) + 2 * margin,
+                "color": "6",
+            })
+
+        canvas_data = {
+            "nodes": canvas_nodes,
+            "edges": canvas_edges,
+        }
+        json_text = json.dumps(canvas_data, indent=2, ensure_ascii=False) + "\n"
+        return store.atomic_write_text(abs_canvas, json_text, require_in_vault=True)
+
+    @classmethod
+    def compile_world_model_canvas(
+        cls,
+        store: StateStore,
+        canvas_path_override: Optional[Path] = None,
+        dest_folder: str = "04 - Permanent/Visualizations/Canvases",
+    ) -> Path:
+        """
+        RFC-002: Generates a unified Obsidian-native World Model .canvas combining
+        all curriculum topics into a multi-cluster knowledge constellation in 04 - Permanent/Visualizations/Canvases/.
+        """
+        rel_canvas = f"{dest_folder}/Mnemosyne World Model.canvas"
+        abs_canvas = canvas_path_override or store.gate.validate_path(
+            store.gate.vault_root / rel_canvas,
+            mode="w",
+            require_in_vault=True,
+        )
+
+        topic_slugs = store.list_topic_slugs()
+        topics: List[Dict[str, Any]] = []
+        for s in topic_slugs:
+            try:
+                topics.append(store.load_topic(s))
+            except Exception:
+                continue
+
+        all_nodes: List[Dict[str, Any]] = []
+        all_edges: List[Dict[str, Any]] = []
+
+        cluster_offset_x = 0
+        cluster_offset_y = 0
+        grid_cols = 2
+        col_idx = 0
+        row_max_h = 0
+        colors = ["4", "5", "6", "2", "3", "1"]
+
+        for t_idx, topic in enumerate(topics):
+            slug = topic["slug"]
+            topic_title = topic.get("title") or slug
+            nodes = [nd for nd in topic.get("nodes", []) if not nd.get("archived")]
+            if not nodes:
+                continue
+
+            node_map = {nd["id"]: nd for nd in nodes}
+            depths: Dict[str, int] = {}
+
+            def get_depth(nid: str, visited: Set[str]) -> int:
+                if nid in depths:
+                    return depths[nid]
+                if nid in visited or nid not in node_map:
+                    return 0
+                visited.add(nid)
+                reqs = node_map[nid].get("edges", {}).get("requires", [])
+                valid_reqs = [r for r in reqs if r in node_map]
+                if not valid_reqs:
+                    d = 0
+                else:
+                    d = 1 + max(get_depth(r, visited.copy()) for r in valid_reqs)
+                depths[nid] = d
+                return d
+
+            for nd in nodes:
+                get_depth(nd["id"], set())
+
+            levels: Dict[int, List[str]] = {}
+            for nd in nodes:
+                d = depths.get(nd["id"], 0)
+                levels.setdefault(d, []).append(nd["id"])
+
+            card_w = 380
+            card_h = 240
+            gap_x = 60
+            gap_y = 100
+
+            max_level_count = max(len(nids) for nids in levels.values()) if levels else 1
+            cluster_w = max_level_count * card_w + (max_level_count - 1) * gap_x
+            max_d = max(levels.keys()) if levels else 0
+            cluster_h = (max_d + 1) * card_h + max_d * gap_y
+
+            topic_nodes: List[Dict[str, Any]] = []
+            for d in sorted(levels.keys()):
+                nids = levels[d]
+                count = len(nids)
+                level_w = count * card_w + (count - 1) * gap_x
+                start_x = cluster_offset_x + (cluster_w - level_w) // 2
+                y = cluster_offset_y + d * (card_h + gap_y)
+                for i, nid in enumerate(nids):
+                    nd = node_map[nid]
+                    state = nd.get("state", "new")
+                    fsrs = FSRSState.from_dict(nd.get("fsrs"))
+                    if state == "review" and (fsrs.reps > 0):
+                        badge = "✅ Permanent"
+                        color = "4"
+                    elif state in ("learning", "relearning", "review") or (fsrs.reps > 0):
+                        badge = "🔄 Learning"
+                        color = "2"
+                    else:
+                        badge = "🔒 Locked"
+                        color = "5" if not nd.get("edges", {}).get("requires") else "1"
+
+                    node_title = VaultGate.sanitize_title(nd.get("title") or nid)
+                    ut_text = nd.get("unconditional_truth") or nd.get("claim") or ""
+                    topic_nodes.append({
+                        "id": f"wm_{slug}_{nid}",
+                        "type": "text",
+                        "text": f"### [[{node_title}|{nd.get('title') or nid}]]\n**Topic:** `{slug}` | {badge}\n\n---\n\n> **Unconditional Truth:**\n> {cls.neutralize_markdown_injections(ut_text)}",
+                        "x": start_x + i * (card_w + gap_x),
+                        "y": y,
+                        "width": card_w,
+                        "height": card_h,
+                        "color": color,
+                    })
+
+            for nd in nodes:
+                nid = nd["id"]
+                for req in nd.get("edges", {}).get("requires", []):
+                    if req in node_map:
+                        all_edges.append({
+                            "id": f"wm_edge_{slug}_{req}_{nid}",
+                            "fromNode": f"wm_{slug}_{req}",
+                            "fromSide": "bottom",
+                            "toNode": f"wm_{slug}_{nid}",
+                            "toSide": "top",
+                            "label": "requires",
+                        })
+
+            margin = 50
+            group_color = colors[t_idx % len(colors)]
+            all_nodes.append({
+                "id": f"wm_group_{slug}",
+                "type": "group",
+                "label": f"{topic_title} — {topic.get('domain', 'General')}",
+                "x": cluster_offset_x - margin,
+                "y": cluster_offset_y - margin,
+                "width": cluster_w + 2 * margin,
+                "height": cluster_h + 2 * margin,
+                "color": group_color,
+            })
+            all_nodes.extend(topic_nodes)
+
+            col_idx += 1
+            row_max_h = max(row_max_h, cluster_h + 2 * margin)
+            if col_idx >= grid_cols:
+                col_idx = 0
+                cluster_offset_x = 0
+                cluster_offset_y += row_max_h + 200
+                row_max_h = 0
+            else:
+                cluster_offset_x += cluster_w + 2 * margin + 200
+
+        canvas_data = {
+            "nodes": all_nodes,
+            "edges": all_edges,
+        }
+        json_text = json.dumps(canvas_data, indent=2, ensure_ascii=False) + "\n"
+        return store.atomic_write_text(abs_canvas, json_text, require_in_vault=True)
 
 
 # ==============================================================================
@@ -4658,6 +5009,7 @@ def cmd_stash(store: StateStore, args: argparse.Namespace) -> Any:
                     "topic": args.topic,
                     "node": args.node,
                     "production": getattr(args, "production", "") or "",
+                    "thinking": getattr(args, "thinking", None),
                     "probe": getattr(args, "probe", None),
                     "claim": getattr(args, "claim", None),
                     "rubric": getattr(args, "rubric", None),
@@ -5320,6 +5672,7 @@ def cmd_synthesize(store: StateStore, args: argparse.Namespace) -> Dict[str, Any
         stash_rows = store.read_jsonl("stash.jsonl")
         compiled_notes: List[Dict[str, Any]] = []
         compiled_mocs: List[str] = []
+        compiled_canvases: List[str] = []
         conflicts: List[str] = []
 
         for slug in slugs:
@@ -5382,6 +5735,11 @@ def cmd_synthesize(store: StateStore, args: argparse.Namespace) -> Dict[str, Any
 
             moc_path = MDCompiler.compile_moc(store, topic)
             compiled_mocs.append(str(moc_path.relative_to(store.gate.vault_root)))
+            try:
+                canvas_path = MDCompiler.compile_topic_canvas(store, topic)
+                compiled_canvases.append(str(canvas_path.relative_to(store.gate.vault_root)))
+            except Exception:
+                pass
             store.save_topic(topic)
 
         anki_report: Optional[Dict[str, Any]] = None
@@ -5400,8 +5758,54 @@ def cmd_synthesize(store: StateStore, args: argparse.Namespace) -> Dict[str, Any
             "compiled_notes_count": len(compiled_notes),
             "compiled_notes": compiled_notes,
             "compiled_mocs": compiled_mocs,
+            "compiled_canvases": compiled_canvases,
             "conflicts": conflicts,
         }
+
+
+def cmd_canvas(store: StateStore, args: argparse.Namespace) -> Dict[str, Any]:
+    """
+    RFC-002: Compiles Obsidian-native .canvas knowledge graph files with topological
+    layered layout, domain cluster groups, and hyperedge prerequisite paths.
+    """
+    with store.lock():
+        store.ensure_initialized()
+        is_global = getattr(args, "global_model", False) or getattr(args, "all", False)
+        topic_slug = getattr(args, "topic", None)
+        dest_folder = getattr(args, "dest", "04 - Permanent/Visualizations/Canvases") or "04 - Permanent/Visualizations/Canvases"
+
+        results: List[Dict[str, Any]] = []
+
+        if topic_slug:
+            t_slug = VaultGate.validate_slug(topic_slug, "topic")
+            if not store.state_path("topics", f"{t_slug}.json").exists():
+                raise ValidationError(f"Topic {t_slug!r} not found.")
+            t_data = store.load_topic(t_slug)
+            p = MDCompiler.compile_topic_canvas(store, t_data, dest_folder=dest_folder)
+            results.append({
+                "topic": t_slug,
+                "canvas_path": str(p),
+                "nodes": len([n for n in t_data.get("nodes", []) if not n.get("archived")]),
+            })
+
+        if is_global or not topic_slug:
+            if not topic_slug:
+                for slug in store.list_topic_slugs():
+                    t_data = store.load_topic(slug)
+                    p = MDCompiler.compile_topic_canvas(store, t_data, dest_folder=dest_folder)
+                    results.append({
+                        "topic": slug,
+                        "canvas_path": str(p),
+                        "nodes": len([n for n in t_data.get("nodes", []) if not n.get("archived")]),
+                    })
+            wm_p = MDCompiler.compile_world_model_canvas(store, dest_folder=dest_folder)
+            results.append({
+                "topic": "global",
+                "canvas_path": str(wm_p),
+                "topics_included": len(store.list_topic_slugs()),
+            })
+
+        return {"ok": True, "canvases": results}
 
 
 def cmd_sync_anki(store: StateStore, args: argparse.Namespace) -> Dict[str, Any]:
@@ -6033,6 +6437,1624 @@ def cmd_report(store: StateStore, args: argparse.Namespace) -> Dict[str, Any]:
     }
 
 
+def _generate_study_dock_html() -> str:
+    """
+    RFC-002: Generates the offline single-page HTML/JS application for the loopback Study Dock.
+    Styled after LearnHarness with KaTeX-compatible typography, 4-band confidence rail,
+    'Think Out Loud' reasoning area, Web Speech API dictation, horizontal curriculum step rail,
+    and interactive DAG minimap.
+    """
+    return """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mnemosyne — Study Dock</title>
+<style>
+  :root {
+    --bg: #090a0f;
+    --panel-bg: #11131a;
+    --card: #171923;
+    --card-hover: #1f2330;
+    --border: #252836;
+    --border-light: #32374a;
+    --text: #f0f3f8;
+    --muted: #8c95a6;
+    --subdued: #5a6275;
+    --accent: #e5a93c;
+    --accent-glow: rgba(229, 169, 60, 0.16);
+    --purple: #a371f7;
+    --purple-glow: rgba(163, 113, 247, 0.12);
+    --blue: #38bdf8;
+    --blue-glow: rgba(56, 189, 248, 0.12);
+    --success: #2ea043;
+    --success-glow: rgba(46, 160, 67, 0.15);
+    --danger: #f85149;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    height: 100vh;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  header {
+    background: var(--panel-bg);
+    border-bottom: 1px solid var(--border);
+    height: 52px;
+    padding: 0 18px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-shrink: 0;
+  }
+  .brand-area { display: flex; align-items: center; gap: 10px; }
+  .brand-icon { font-size: 20px; filter: drop-shadow(0 0 8px rgba(229,169,60,0.4)); }
+  .brand-title { font-size: 14px; font-weight: 700; color: var(--text); }
+  .brand-badge {
+    background: var(--accent-glow);
+    color: var(--accent);
+    border: 1px solid rgba(229, 169, 60, 0.35);
+    font-size: 10px;
+    font-weight: 700;
+    padding: 2px 7px;
+    border-radius: 999px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+  }
+  .mode-switch-group {
+    display: flex;
+    background: #0a0b10;
+    padding: 2px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+  }
+  .mode-tab {
+    padding: 5px 12px;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--muted);
+    background: transparent;
+    border: none;
+    border-radius: 6px;
+    cursor: pointer;
+    transition: all 0.15s ease;
+  }
+  .mode-tab:hover { color: var(--text); }
+  .mode-tab.active {
+    background: var(--card);
+    color: var(--accent);
+    box-shadow: 0 2px 6px rgba(0,0,0,0.3);
+  }
+  .header-actions { display: flex; align-items: center; gap: 8px; }
+  button {
+    background: var(--card);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 6px 12px;
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    transition: all 0.15s ease;
+  }
+  button:hover { background: var(--card-hover); border-color: var(--border-light); }
+  button.primary {
+    background: var(--accent);
+    color: #0b0c10;
+    border: 1px solid var(--accent);
+    font-weight: 700;
+  }
+  button.primary:hover { background: #f0b44b; opacity: 0.95; }
+
+  .workspace {
+    flex: 1;
+    display: flex;
+    overflow: hidden;
+  }
+
+  .sidebar {
+    width: 290px;
+    background: var(--panel-bg);
+    border-right: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    flex-shrink: 0;
+  }
+  .sidebar-header {
+    padding: 12px 14px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .sidebar-top-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+  .sidebar-title {
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--muted);
+  }
+  .search-input {
+    width: 100%;
+    background: #0b0d13;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 6px 10px;
+    color: var(--text);
+    font-size: 12px;
+  }
+  .search-input:focus { outline: none; border-color: var(--accent); }
+  .topic-list {
+    flex: 1;
+    overflow-y: auto;
+    padding: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .topic-card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 12px;
+    cursor: pointer;
+    transition: all 0.15s ease;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .topic-card:hover {
+    border-color: var(--border-light);
+    transform: translateY(-1px);
+  }
+  .topic-card.active {
+    background: #1c202d;
+    border-color: var(--accent);
+    box-shadow: 0 0 0 1px var(--accent);
+  }
+  .topic-card-header {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 6px;
+  }
+  .topic-card-title {
+    font-size: 13px;
+    font-weight: 600;
+    line-height: 1.3;
+    color: var(--text);
+  }
+  .topic-card-domain {
+    font-size: 10px;
+    font-weight: 500;
+    color: var(--muted);
+    background: rgba(255,255,255,0.06);
+    padding: 2px 5px;
+    border-radius: 4px;
+    white-space: nowrap;
+  }
+  .progress-track {
+    width: 100%;
+    height: 4px;
+    background: #252834;
+    border-radius: 2px;
+    overflow: hidden;
+    display: flex;
+  }
+  .progress-fill-perm { background: var(--success); }
+  .progress-fill-due { background: var(--accent); }
+  .topic-card-badges {
+    display: flex;
+    gap: 8px;
+    font-size: 11px;
+    font-weight: 600;
+  }
+  .badge-due { color: var(--accent); }
+  .badge-new { color: var(--blue); }
+  .badge-perm { color: var(--success); }
+
+  .sidebar-footer {
+    padding: 10px 14px;
+    border-top: 1px solid var(--border);
+    background: #0c0e14;
+    font-size: 11px;
+    color: var(--muted);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .main-stage {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    overflow-y: auto;
+    background: var(--bg);
+  }
+
+  /* Step Rail */
+  .step-rail-container {
+    background: #0e1017;
+    border-bottom: 1px solid var(--border);
+    padding: 8px 18px;
+    overflow-x: auto;
+    white-space: nowrap;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+  .step-rail-label {
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    color: var(--subdued);
+    margin-right: 4px;
+    letter-spacing: 0.05em;
+  }
+  .step-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: 6px;
+    background: var(--card);
+    border: 1px solid var(--border);
+    font-size: 12px;
+    color: var(--muted);
+    cursor: pointer;
+    transition: all 0.15s ease;
+    user-select: none;
+  }
+  .step-pill:hover {
+    color: var(--text);
+    border-color: var(--border-light);
+  }
+  .step-pill.active {
+    background: #252834;
+    color: var(--accent);
+    border-color: var(--accent);
+    font-weight: 600;
+  }
+  .step-pill.due { border-color: rgba(229,169,60,0.5); }
+  .step-pill.perm { color: var(--text); }
+  .step-pill.locked { opacity: 0.5; }
+
+  .study-grid {
+    display: grid;
+    grid-template-columns: 1fr 320px;
+    gap: 20px;
+    padding: 22px 24px;
+    max-width: 1500px;
+    margin: 0 auto;
+    width: 100%;
+  }
+  .study-pane {
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }
+
+  .breadcrumbs {
+    font-size: 12px;
+    color: var(--muted);
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .node-title {
+    font-size: 24px;
+    font-weight: 700;
+    color: var(--text);
+    line-height: 1.25;
+  }
+  .node-tags-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-top: 4px;
+  }
+  .status-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 8px;
+    border-radius: 5px;
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+  }
+  .status-badge.perm { background: var(--success-glow); color: #4ade80; border: 1px solid rgba(74,222,128,0.3); }
+  .status-badge.due { background: var(--accent-glow); color: var(--accent); border: 1px solid rgba(229,169,60,0.4); }
+  .status-badge.unlocked { background: var(--blue-glow); color: var(--blue); border: 1px solid rgba(56,189,248,0.3); }
+  .status-badge.locked { background: rgba(90,98,117,0.15); color: #94a3b8; border: 1px solid rgba(90,98,117,0.3); }
+  .telemetry-pill {
+    font-size: 11px;
+    color: var(--muted);
+    background: #141720;
+    border: 1px solid var(--border);
+    padding: 3px 8px;
+    border-radius: 5px;
+  }
+
+  .callout-truth {
+    background: var(--purple-glow);
+    border: 1px solid rgba(163, 113, 247, 0.35);
+    border-left: 4px solid var(--purple);
+    border-radius: 8px;
+    padding: 14px 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .callout-truth .callout-label {
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--purple);
+  }
+  .callout-truth .callout-body {
+    font-size: 15px;
+    line-height: 1.55;
+    color: #f1ecfa;
+  }
+
+  .callout-motivated {
+    background: var(--blue-glow);
+    border: 1px solid rgba(56, 189, 248, 0.3);
+    border-left: 4px solid var(--blue);
+    border-radius: 8px;
+    padding: 14px 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .callout-motivated .callout-label {
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--blue);
+  }
+  .callout-motivated .callout-body {
+    font-size: 14px;
+    line-height: 1.55;
+    color: #e2f2fc;
+  }
+
+  .dock-card {
+    background: #13151e;
+    border: 1px solid #272b3a;
+    border-radius: 10px;
+    padding: 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    box-shadow: 0 4px 20px rgba(0,0,0,0.3);
+  }
+  .dock-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    border-bottom: 1px solid var(--border);
+    padding-bottom: 10px;
+  }
+  .dock-title {
+    font-size: 12px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--accent);
+  }
+  .probe-stem {
+    font-size: 15px;
+    font-weight: 600;
+    line-height: 1.5;
+    color: #ffffff;
+  }
+  .input-label {
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--muted);
+    margin-bottom: 6px;
+  }
+  textarea {
+    width: 100%;
+    background: #0b0c12;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 10px 12px;
+    color: var(--text);
+    font-family: inherit;
+    font-size: 14px;
+    line-height: 1.45;
+    resize: vertical;
+  }
+  textarea:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+
+  .think-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 6px;
+  }
+  .dictate-btn {
+    background: #1b1e2a;
+    border: 1px solid var(--border);
+    padding: 3px 8px;
+    border-radius: 4px;
+    font-size: 11px;
+    color: var(--text);
+  }
+  .dictate-btn.recording {
+    background: var(--danger);
+    color: #fff;
+    border-color: var(--danger);
+    animation: dictate-pulse 1.4s infinite;
+  }
+  @keyframes dictate-pulse {
+    0% { opacity: 1; }
+    50% { opacity: 0.55; }
+    100% { opacity: 1; }
+  }
+
+  .confidence-rail {
+    display: flex;
+    gap: 8px;
+  }
+  .conf-btn {
+    flex: 1;
+    padding: 8px;
+    background: #181b26;
+    border: 1px solid var(--border);
+    color: var(--muted);
+    font-size: 12px;
+    font-weight: 500;
+    border-radius: 6px;
+    transition: all 0.15s;
+    justify-content: center;
+  }
+  .conf-btn:hover { background: #222634; color: var(--text); }
+  .conf-btn.selected {
+    background: var(--accent-glow);
+    border-color: var(--accent);
+    color: var(--accent);
+    font-weight: 700;
+  }
+
+  .dock-actions {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    border-top: 1px solid var(--border);
+    padding-top: 12px;
+  }
+  .stash-status { font-size: 12px; color: var(--muted); }
+
+  .inspector-pane {
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }
+  .inspector-card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .inspector-card h3 {
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--muted);
+  }
+  .minimap-container {
+    background: #0b0c12;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    min-height: 220px;
+    padding: 8px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .modal-overlay {
+    position: fixed;
+    top: 0; left: 0; right: 0; bottom: 0;
+    background: rgba(0,0,0,0.7);
+    backdrop-filter: blur(4px);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    z-index: 1000;
+  }
+  .modal-overlay.open { display: flex; }
+  .modal-box {
+    background: var(--panel-bg);
+    border: 1px solid var(--border-light);
+    border-radius: 10px;
+    width: 440px;
+    max-width: 90vw;
+    padding: 22px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    box-shadow: 0 10px 30px rgba(0,0,0,0.5);
+  }
+  .modal-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+  .modal-header h2 { font-size: 15px; font-weight: 700; }
+  .form-group {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .form-group label {
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--muted);
+  }
+  .form-group input, .form-group textarea {
+    background: #0b0c12;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 7px 10px;
+    color: var(--text);
+    font-size: 13px;
+  }
+  .modal-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+    margin-top: 6px;
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand-area">
+    <span class="brand-icon">🧠</span>
+    <div class="brand-title">Mnemosyne</div>
+    <div class="brand-badge">STUDY DOCK</div>
+  </div>
+  <div class="mode-switch-group">
+    <button type="button" class="mode-tab active" id="tabAll" onclick="setMode('all')">👁 All Nodes</button>
+    <button type="button" class="mode-tab" id="tabLearn" onclick="setMode('learn')">📖 Teaching (Frontier)</button>
+    <button type="button" class="mode-tab" id="tabPractice" onclick="setMode('practice')">⚡ Practice (Due)</button>
+  </div>
+  <div class="header-actions">
+    <button type="button" onclick="triggerCanvas()">🎨 Canvas (Visualizations)</button>
+    <button type="button" onclick="triggerSync()">🔄 Sync</button>
+  </div>
+</header>
+
+<div class="workspace">
+  <!-- Left Sidebar: Topics -->
+  <aside class="sidebar">
+    <div class="sidebar-header">
+      <div class="sidebar-top-row">
+        <span class="sidebar-title">Curriculum Topics</span>
+        <button type="button" onclick="openNewTopicModal()" style="padding:3px 8px; font-size:11px;">+ New Topic</button>
+      </div>
+      <input type="text" class="search-input" id="topicSearch" placeholder="Filter topics..." oninput="filterTopics(this.value)">
+    </div>
+    <div class="topic-list" id="topicList">
+      <!-- Injected via JS -->
+    </div>
+    <div class="sidebar-footer" id="sidebarFooter">
+      <div><strong>Canvas:</strong> 04 - Permanent/Visualizations/Canvases/</div>
+      <div><strong>Air-Gap:</strong> 100% Local Loopback</div>
+    </div>
+  </aside>
+
+  <!-- Main Center Workspace -->
+  <main class="main-stage">
+    <!-- Horizontal Step Rail (Breadcrumbs) -->
+    <div class="step-rail-container" id="stepRailContainer">
+      <span class="step-rail-label">Steps:</span>
+      <div id="stepRail" style="display:inline-flex; gap:8px;"></div>
+    </div>
+
+    <!-- Active Study Grid -->
+    <div class="study-grid">
+      <div class="study-pane">
+        <div class="node-header-card">
+          <div class="breadcrumbs">
+            <span id="bcDomain">Domain</span> <span>/</span>
+            <span id="bcTopic">Topic</span> <span>/</span>
+            <span id="bcNodeId">Node</span>
+          </div>
+          <h1 class="node-title" id="nodeTitle">Select a topic to start</h1>
+          <div class="node-tags-row">
+            <span class="status-badge perm" id="nodeStatusBadge">✅ Permanent</span>
+            <span class="telemetry-pill" id="nodeTelemetryPill">S: — · Due: —</span>
+            <a href="#" class="telemetry-pill obsidian-link" id="obsidianLink" target="_blank" style="display:none;">📄 Open in Obsidian</a>
+          </div>
+        </div>
+
+        <div class="callout-truth" id="truthCard">
+          <div class="callout-label">Unconditional Truth (Invariant Axiom)</div>
+          <div class="callout-body" id="unconditionalTruth">—</div>
+        </div>
+
+        <div class="callout-motivated" id="motivatedCard" style="display:none;">
+          <div class="callout-label">Motivated Discovery (Causal Context & Mechanics)</div>
+          <div class="callout-body" id="motivatedDiscovery">—</div>
+        </div>
+
+        <div class="dock-card">
+          <div class="dock-header">
+            <div class="dock-title">Diagnostic Retrieval Check</div>
+            <div style="font-size:12px; color:var(--muted)" id="probeHint">Active Recall</div>
+          </div>
+          <div class="probe-stem" id="probeStem">Select a step or click Next to load a node.</div>
+
+          <div>
+            <div class="input-label">Your Verbatim Production</div>
+            <textarea id="productionText" rows="3" placeholder="Enter your verbatim answer here... (↵ submits with Ctrl/Cmd or click Commit)"></textarea>
+          </div>
+
+          <div>
+            <div class="think-header">
+              <div class="input-label">Think Out Loud (Causal Mechanics & Invariants)</div>
+              <button type="button" class="dictate-btn" id="dictateBtn" onclick="toggleDictation()">🎤 Dictate</button>
+            </div>
+            <textarea id="thinkingText" rows="2" placeholder="Why this answer? Whatever comes to mind — your mental model, underlying derivation, or uncertainties..."></textarea>
+          </div>
+
+          <div>
+            <div class="input-label">Pre-Feedback Confidence</div>
+            <div class="confidence-rail">
+              <button type="button" class="conf-btn" data-val="1" onclick="selectConfidence(1)">1: Guessing (25%)</button>
+              <button type="button" class="conf-btn" data-val="2" onclick="selectConfidence(2)">2: Half Unsure (50%)</button>
+              <button type="button" class="conf-btn selected" data-val="3" onclick="selectConfidence(3)">3: Fairly Sure (70%)</button>
+              <button type="button" class="conf-btn" data-val="4" onclick="selectConfidence(4)">4: Certain (90%)</button>
+            </div>
+          </div>
+
+          <div class="dock-actions">
+            <span class="stash-status" id="stashStatus">Ready</span>
+            <div style="display:flex; gap:8px;">
+              <button type="button" onclick="fetchNextNode()">⏭ Next</button>
+              <button type="button" class="primary" onclick="submitStash()">↵ Commit Production</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Right Inspector -->
+      <aside class="inspector-pane">
+        <div class="inspector-card">
+          <h3>Curriculum Minimap</h3>
+          <div class="minimap-container" id="minimapSvg">Select a topic to view graph</div>
+        </div>
+        <div class="inspector-card">
+          <h3>Topic Progress</h3>
+          <div id="topicProgressStats" style="font-size:12px; color:var(--muted); line-height:1.7;">
+            No topic loaded.
+          </div>
+        </div>
+        <div class="inspector-card">
+          <h3>Keyboard Shortcuts</h3>
+          <div style="font-size:11px; color:var(--muted); line-height:1.6;">
+            <div><kbd style="color:var(--text); background:#272b38; padding:1px 4px; border-radius:3px;">Ctrl</kbd> + <kbd style="color:var(--text); background:#272b38; padding:1px 4px; border-radius:3px;">Enter</kbd> : Commit Stash</div>
+            <div><kbd style="color:var(--text); background:#272b38; padding:1px 4px; border-radius:3px;">Alt</kbd> + <kbd style="color:var(--text); background:#272b38; padding:1px 4px; border-radius:3px;">N</kbd> : Next Node</div>
+            <div><kbd style="color:var(--text); background:#272b38; padding:1px 4px; border-radius:3px;">Alt</kbd> + <kbd style="color:var(--text); background:#272b38; padding:1px 4px; border-radius:3px;">P</kbd> : Toggle Practice</div>
+          </div>
+        </div>
+      </aside>
+    </div>
+  </main>
+</div>
+
+<!-- Modal: New Topic -->
+<div class="modal-overlay" id="newTopicModal">
+  <div class="modal-box">
+    <div class="modal-header">
+      <h2>Create Curriculum Topic</h2>
+      <button type="button" onclick="closeNewTopicModal()" style="border:none; background:transparent; font-size:16px;">✕</button>
+    </div>
+    <div class="form-group">
+      <label>Topic Title</label>
+      <input type="text" id="newTopicTitle" placeholder="e.g. Distributed Consensus (Raft)">
+    </div>
+    <div class="form-group">
+      <label>Domain</label>
+      <input type="text" id="newTopicDomain" placeholder="e.g. Distributed Systems">
+    </div>
+    <div class="form-group">
+      <label>Learning Goal / Context</label>
+      <textarea id="newTopicGoal" rows="3" placeholder="Describe the target mental model or mastery scope..."></textarea>
+    </div>
+    <div class="modal-actions">
+      <button type="button" onclick="closeNewTopicModal()">Cancel</button>
+      <button type="button" class="primary" onclick="createTopic()">Create Topic</button>
+    </div>
+  </div>
+</div>
+
+<script>
+let allTopics = [];
+let currentTopicSlug = null;
+let currentTopicData = null;
+let currentNode = null;
+let currentMode = 'all'; // 'all', 'learn', 'practice'
+let selectedConfidence = 3;
+let recognition = null;
+let isRecording = false;
+
+function escapeHtml(str) {
+  if (!str) return '';
+  return str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+async function init() {
+  try {
+    const statRes = await fetch('/api/status');
+    const statData = await statRes.json();
+    if (statData.ok) {
+      document.getElementById('sidebarFooter').innerHTML = `
+        <div><strong>Canvas:</strong> 04 - Permanent/Visualizations/Canvases/</div>
+        <div><strong>Pending Stash:</strong> ${statData.stash_pending || 0}</div>
+        <div><strong>Retention:</strong> ${statData.memory ? Math.round((statData.memory.observed_retention || 0.9) * 100) : 90}%</div>
+      `;
+    }
+  } catch (e) {}
+
+  await loadTopics();
+}
+
+async function loadTopics(selectSlug = null) {
+  try {
+    const res = await fetch('/api/topics');
+    const data = await res.json();
+    allTopics = data.topics || [];
+    renderTopicList();
+    if (allTopics.length > 0) {
+      const targetSlug = selectSlug || (allTopics.some(t => t.slug === currentTopicSlug) ? currentTopicSlug : allTopics[0].slug);
+      selectTopic(targetSlug);
+    }
+  } catch (err) {
+    console.error('Failed to load topics:', err);
+  }
+}
+
+function renderTopicList(filterText = '') {
+  const container = document.getElementById('topicList');
+  container.innerHTML = '';
+  const filtered = allTopics.filter(t => {
+    const matchesSearch = !filterText || t.title.toLowerCase().includes(filterText.toLowerCase()) || t.domain.toLowerCase().includes(filterText.toLowerCase());
+    if (!matchesSearch) return false;
+    if (currentMode === 'practice') return (t.due_count || 0) > 0;
+    if (currentMode === 'learn') return (t.unlocked_new_count || 0) > 0;
+    return true;
+  });
+
+  if (filtered.length === 0) {
+    container.innerHTML = '<div style="padding:16px; font-size:12px; color:var(--muted); text-align:center;">No topics match filter.</div>';
+    return;
+  }
+
+  filtered.forEach(t => {
+    const card = document.createElement('div');
+    card.className = `topic-card ${t.slug === currentTopicSlug ? 'active' : ''}`;
+    card.onclick = () => selectTopic(t.slug);
+
+    const total = t.nodes_count || 1;
+    const permPct = Math.round(((t.mastered_count || 0) / total) * 100);
+    const duePct = Math.round(((t.due_count || 0) / total) * 100);
+
+    card.innerHTML = `
+      <div class="topic-card-header">
+        <div class="topic-card-title">${escapeHtml(t.title)}</div>
+        <div class="topic-card-domain">${escapeHtml(t.domain)}</div>
+      </div>
+      <div class="progress-track">
+        <div class="progress-fill-perm" style="width: ${permPct}%"></div>
+        <div class="progress-fill-due" style="width: ${duePct}%"></div>
+      </div>
+      <div class="topic-card-badges">
+        ${t.due_count > 0 ? `<span class="badge-due">🔄 ${t.due_count} Due</span>` : ''}
+        ${t.unlocked_new_count > 0 ? `<span class="badge-new">🎯 ${t.unlocked_new_count} New</span>` : ''}
+        ${t.mastered_count > 0 ? `<span class="badge-perm">✅ ${t.mastered_count}</span>` : ''}
+        <span style="color:var(--subdued); margin-left:auto;">${t.nodes_count} nodes</span>
+      </div>
+    `;
+    container.appendChild(card);
+  });
+}
+
+function filterTopics(val) {
+  renderTopicList(val);
+}
+
+function setMode(mode) {
+  currentMode = mode;
+  document.getElementById('tabAll').classList.toggle('active', mode === 'all');
+  document.getElementById('tabLearn').classList.toggle('active', mode === 'learn');
+  document.getElementById('tabPractice').classList.toggle('active', mode === 'practice');
+  renderTopicList(document.getElementById('topicSearch').value);
+  fetchNextNode();
+}
+
+async function selectTopic(slug) {
+  if (!slug) return;
+  currentTopicSlug = slug;
+  document.querySelectorAll('.topic-card').forEach(el => el.classList.remove('active'));
+  renderTopicList(document.getElementById('topicSearch').value);
+
+  try {
+    const res = await fetch(`/api/topic?slug=${encodeURIComponent(slug)}`);
+    const data = await res.json();
+    if (data.topic) {
+      currentTopicData = data.topic;
+      document.getElementById('bcDomain').textContent = currentTopicData.domain || 'General';
+      document.getElementById('bcTopic').textContent = currentTopicData.title || currentTopicSlug;
+      renderStepRail(currentTopicData.nodes || []);
+      renderMinimap(currentTopicData.nodes || []);
+      updateTopicProgress(currentTopicData);
+      fetchNextNode();
+    }
+  } catch (err) {
+    console.error('Failed to load topic:', err);
+  }
+}
+
+function renderStepRail(nodes) {
+  const rail = document.getElementById('stepRail');
+  rail.innerHTML = '';
+  if (!nodes || nodes.length === 0) {
+    rail.innerHTML = '<span style="font-size:12px; color:var(--muted)">No nodes defined</span>';
+    return;
+  }
+
+  nodes.forEach((nd, idx) => {
+    const pill = document.createElement('div');
+    const isDue = nd.is_due;
+    const isMastered = nd.is_mastered;
+    const isUnlocked = nd.is_unlocked;
+    const isLocked = !isMastered && !isUnlocked && !isDue;
+
+    pill.className = `step-pill ${isDue ? 'due' : ''} ${isMastered ? 'perm' : ''} ${isLocked ? 'locked' : ''}`;
+    pill.id = `step-pill-${nd.id}`;
+    const icon = isMastered ? '✅' : (isDue ? '🔄' : (isUnlocked ? '🎯' : '🔒'));
+    pill.innerHTML = `<span>${idx + 1}.</span> <span>${escapeHtml(nd.title || nd.id)}</span> <span>${icon}</span>`;
+    pill.onclick = () => selectNodeById(nd.id);
+    rail.appendChild(pill);
+  });
+}
+
+function updateTopicProgress(topic) {
+  const nodes = topic.nodes || [];
+  const total = nodes.length;
+  const mastered = nodes.filter(n => n.is_mastered).length;
+  const due = nodes.filter(n => n.is_due).length;
+  const unlocked = nodes.filter(n => n.is_unlocked).length;
+  const locked = total - mastered - due - unlocked;
+
+  document.getElementById('topicProgressStats').innerHTML = `
+    <div><strong>Total Nodes:</strong> ${total}</div>
+    <div>✅ <strong>Permanent Mastered:</strong> ${mastered}</div>
+    <div>🔄 <strong>Spaced Reviews Due:</strong> ${due}</div>
+    <div>🎯 <strong>Ready to Encode:</strong> ${unlocked}</div>
+    <div>🔒 <strong>Prerequisite Locked:</strong> ${Math.max(0, locked)}</div>
+  `;
+}
+
+async function selectNodeById(nodeId) {
+  if (!currentTopicSlug || !nodeId) return;
+  try {
+    const res = await fetch(`/api/node?topic=${encodeURIComponent(currentTopicSlug)}&node=${encodeURIComponent(nodeId)}`);
+    const data = await res.json();
+    if (data.node) {
+      displayNode(data.node);
+    }
+  } catch (err) {
+    console.error('Failed to load node:', err);
+  }
+}
+
+async function fetchNextNode() {
+  if (!currentTopicSlug) return;
+  try {
+    const res = await fetch(`/api/next?slug=${encodeURIComponent(currentTopicSlug)}&mode=${currentMode}`);
+    const data = await res.json();
+    const nd = data.node || data.next;
+    if (nd) {
+      displayNode(nd);
+    } else {
+      showEmptyState();
+    }
+  } catch (err) {
+    console.error('Fetch next error:', err);
+  }
+}
+
+function showEmptyState() {
+  currentNode = null;
+  document.getElementById('bcNodeId').textContent = 'Queue Complete';
+  document.getElementById('nodeTitle').textContent = currentMode === 'practice'
+    ? 'No reviews due for this topic!'
+    : (currentMode === 'learn' ? 'All frontier nodes encoded!' : 'All nodes mastered!');
+
+  document.getElementById('nodeStatusBadge').className = 'status-badge perm';
+  document.getElementById('nodeStatusBadge').textContent = '✅ Up to Date';
+  document.getElementById('nodeTelemetryPill').textContent = 'All scheduled reviews completed';
+  document.getElementById('obsidianLink').style.display = 'none';
+
+  document.getElementById('unconditionalTruth').textContent = currentMode === 'practice'
+    ? 'Your retention schedule is in equilibrium. Switch to Teaching mode to encode new frontier concepts, or pick any node from the step rail.'
+    : 'All nodes in this curriculum topic are either mastered or locked behind active prerequisites.';
+  document.getElementById('motivatedCard').style.display = 'none';
+  document.getElementById('probeStem').textContent = 'Click on any step in the step rail above to review notes, or switch modes in the top bar.';
+  document.getElementById('productionText').value = '';
+  document.getElementById('thinkingText').value = '';
+}
+
+function displayNode(nd) {
+  currentNode = nd;
+  document.getElementById('bcNodeId').textContent = nd.id;
+  document.getElementById('nodeTitle').textContent = nd.title || nd.id;
+
+  const stateTag = document.getElementById('nodeStatusBadge');
+  if (nd.is_mastered) {
+    stateTag.className = 'status-badge perm';
+    stateTag.textContent = '✅ Permanent Mastered';
+  } else if (nd.is_due) {
+    stateTag.className = 'status-badge due';
+    stateTag.textContent = '🔄 Review Due';
+  } else if (nd.is_unlocked) {
+    stateTag.className = 'status-badge unlocked';
+    stateTag.textContent = '🎯 Active Frontier';
+  } else {
+    stateTag.className = 'status-badge locked';
+    stateTag.textContent = '🔒 Prerequisite Locked';
+  }
+
+  const sStr = nd.stability !== undefined && nd.stability !== null ? `${Number(nd.stability).toFixed(1)}d` : '—';
+  const dueStr = nd.due || '—';
+  const reps = nd.reps !== undefined ? nd.reps : 0;
+  document.getElementById('nodeTelemetryPill').textContent = `S: ${sStr} · Due: ${dueStr} · Reps: ${reps}`;
+
+  // Obsidian link
+  const obsLink = document.getElementById('obsidianLink');
+  if (nd.title) {
+    obsLink.style.display = 'inline-flex';
+    obsLink.href = `obsidian://open?vault=Vault&file=04%20-%20Permanent%2F${encodeURIComponent(nd.title)}`;
+  } else {
+    obsLink.style.display = 'none';
+  }
+
+  document.getElementById('unconditionalTruth').textContent = nd.unconditional_truth || nd.claim || '—';
+
+  const md = nd.motivated_discovery;
+  const mdCard = document.getElementById('motivatedCard');
+  if (md) {
+    document.getElementById('motivatedDiscovery').textContent = md;
+    mdCard.style.display = 'flex';
+  } else {
+    mdCard.style.display = 'none';
+  }
+
+  document.getElementById('probeStem').textContent = nd.probe || nd.claim || 'Explain this concept in your own words.';
+  document.getElementById('productionText').value = '';
+  document.getElementById('thinkingText').value = '';
+  document.getElementById('stashStatus').textContent = 'Ready';
+
+  // Highlight step pill
+  document.querySelectorAll('.step-pill').forEach(el => el.classList.remove('active'));
+  const activePill = document.getElementById(`step-pill-${nd.id}`);
+  if (activePill) {
+    activePill.classList.add('active');
+    activePill.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'center' });
+  }
+
+  // Update minimap active
+  if (currentTopicData && currentTopicData.nodes) {
+    renderMinimap(currentTopicData.nodes);
+  }
+}
+
+function selectConfidence(val) {
+  selectedConfidence = val;
+  document.querySelectorAll('.conf-btn').forEach(btn => {
+    btn.classList.toggle('selected', parseInt(btn.dataset.val) === val);
+  });
+}
+
+function toggleDictation() {
+  const btn = document.getElementById('dictateBtn');
+  const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SpeechRec) {
+    alert('Web Speech API not supported in this browser. Please type directly.');
+    return;
+  }
+  if (!recognition) {
+    recognition = new SpeechRec();
+    recognition.continuous = true;
+    recognition.interimResults = true;
+    recognition.onresult = (e) => {
+      let final = '';
+      for (let i = e.resultIndex; i < e.results.length; ++i) {
+        if (e.results[i].isFinal) final += e.results[i][0].transcript + ' ';
+      }
+      const target = document.getElementById('thinkingText');
+      if (final) target.value += (target.value ? ' ' : '') + final.trim();
+    };
+    recognition.onerror = () => { isRecording = false; btn.classList.remove('recording'); btn.textContent = '🎤 Dictate'; };
+    recognition.onend = () => { isRecording = false; btn.classList.remove('recording'); btn.textContent = '🎤 Dictate'; };
+  }
+
+  if (!isRecording) {
+    recognition.start();
+    isRecording = true;
+    btn.classList.add('recording');
+    btn.textContent = '⏹ Stop Dictation';
+  } else {
+    recognition.stop();
+    isRecording = false;
+    btn.classList.remove('recording');
+    btn.textContent = '🎤 Dictate';
+  }
+}
+
+async function submitStash() {
+  if (!currentNode || !currentTopicSlug) {
+    alert('No active node to commit.');
+    return;
+  }
+  const prod = document.getElementById('productionText').value.trim();
+  const thinking = document.getElementById('thinkingText').value.trim();
+  if (!prod) {
+    alert('Please enter your answer in the production field.');
+    return;
+  }
+
+  const payload = {
+    topic: currentTopicSlug,
+    node: currentNode.id,
+    production: prod,
+    thinking: thinking || null,
+    confidence: selectedConfidence,
+    probe: currentNode.probe || '',
+    claim: currentNode.claim || '',
+    rubric: currentNode.rubric || ['Accurate causal explanation of the mechanism'],
+    kind: currentNode.is_due ? 'review' : 'encode',
+    produced: true
+  };
+
+  const statusEl = document.getElementById('stashStatus');
+  statusEl.textContent = 'Stashing...';
+
+  try {
+    const res = await fetch('/api/stash', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await res.json();
+    if (data.ok) {
+      statusEl.textContent = `✅ Stashed (${data.sid.slice(0, 10)}..., pending: ${data.pending})`;
+      setTimeout(() => {
+        loadTopics(currentTopicSlug);
+      }, 700);
+    } else {
+      statusEl.textContent = `❌ Error: ${data.error || 'Failed'}`;
+    }
+  } catch (err) {
+    statusEl.textContent = `❌ Network error: ${err}`;
+  }
+}
+
+async function triggerCanvas() {
+  if (!currentTopicSlug) return;
+  try {
+    const res = await fetch('/api/canvas', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ topic: currentTopicSlug })
+    });
+    const data = await res.json();
+    if (data.ok) {
+      alert(`Obsidian Canvas generated successfully in 04 - Permanent/Visualizations/Canvases!\\nPath: ${data.canvas_path}`);
+    } else {
+      alert(`Canvas error: ${data.error}`);
+    }
+  } catch (err) {
+    alert(`Request error: ${err}`);
+  }
+}
+
+async function triggerSync() {
+  if (!currentTopicSlug) return;
+  try {
+    const res = await fetch('/api/sync', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ topic: currentTopicSlug })
+    });
+    const data = await res.json();
+    if (data.ok) {
+      alert(`Obsidian Vault synchronized successfully!\\nCompiled Notes: ${data.compiled_notes_count || 0}\\nCanvases: ${data.compiled_canvases ? data.compiled_canvases.length : 0}`);
+      loadTopics(currentTopicSlug);
+    } else {
+      alert(`Sync error: ${data.error}`);
+    }
+  } catch (err) {
+    alert(`Sync request error: ${err}`);
+  }
+}
+
+function renderMinimap(nodes) {
+  const container = document.getElementById('minimapSvg');
+  if (!nodes || nodes.length === 0) {
+    container.innerHTML = '<span style="font-size:12px; color:var(--muted)">No nodes</span>';
+    return;
+  }
+  const count = nodes.length;
+  const svgH = Math.max(220, count * 36 + 20);
+  let svg = `<svg width="100%" height="${svgH}" viewBox="0 0 280 ${svgH}" xmlns="http://www.w3.org/2000/svg">`;
+
+  nodes.forEach((nd, i) => {
+    const y = 25 + i * 36;
+    const isCur = currentNode && currentNode.id === nd.id;
+    let color = '#64748b';
+    if (nd.is_mastered) color = '#2ea043';
+    else if (nd.is_due) color = '#e5a93c';
+    else if (nd.is_unlocked) color = '#38bdf8';
+
+    if (isCur) {
+      svg += `<circle cx="20" cy="${y}" r="9" fill="none" stroke="#e5a93c" stroke-width="2" />`;
+    }
+    svg += `<circle cx="20" cy="${y}" r="6" fill="${color}" style="cursor:pointer;" onclick="selectNodeById('${nd.id}')" />`;
+    const label = escapeHtml(nd.title || nd.id);
+    const shortLabel = label.length > 26 ? label.substring(0, 24) + '...' : label;
+    svg += `<text x="36" y="${y+4}" fill="${isCur ? '#f0f3f8' : '#8c95a6'}" font-size="11" font-weight="${isCur ? '700' : '500'}" style="cursor:pointer;" onclick="selectNodeById('${nd.id}')">${shortLabel}</text>`;
+  });
+  svg += '</svg>';
+  container.innerHTML = svg;
+}
+
+function openNewTopicModal() {
+  document.getElementById('newTopicModal').classList.add('open');
+}
+
+function closeNewTopicModal() {
+  document.getElementById('newTopicModal').classList.remove('open');
+}
+
+async function createTopic() {
+  const title = document.getElementById('newTopicTitle').value.trim();
+  const domain = document.getElementById('newTopicDomain').value.trim() || 'General';
+  const goal = document.getElementById('newTopicGoal').value.trim();
+  if (!title) {
+    alert('Please enter a topic title.');
+    return;
+  }
+  try {
+    const res = await fetch('/api/topic/create', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title, domain, goal })
+    });
+    const data = await res.json();
+    if (data.ok) {
+      closeNewTopicModal();
+      document.getElementById('newTopicTitle').value = '';
+      document.getElementById('newTopicGoal').value = '';
+      await loadTopics(data.topic.slug);
+    } else {
+      alert(`Failed to create topic: ${data.error}`);
+    }
+  } catch (err) {
+    alert(`Creation error: ${err}`);
+  }
+}
+
+document.addEventListener('keydown', (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+    submitStash();
+  }
+  if (e.altKey && (e.key === 'n' || e.key === 'N')) {
+    fetchNextNode();
+  }
+  if (e.altKey && (e.key === 'p' || e.key === 'P')) {
+    setMode(currentMode === 'practice' ? 'learn' : 'practice');
+  }
+  if (e.key === 'Escape') {
+    closeNewTopicModal();
+  }
+});
+
+window.addEventListener('DOMContentLoaded', init);
+</script>
+</body>
+</html>"""
+
+
+
+class MnemosyneStudyDockHandler(http.server.BaseHTTPRequestHandler):
+    """
+    RFC-002: Air-gapped Loopback HTTP Study Dock Companion.
+    Serves interactive KaTeX math rendering, Question & Thinking dock,
+    confidence rail, Web Speech API dictation, horizontal curriculum step rail,
+    and interactive DAG minimap.
+    """
+    store: Optional["StateStore"] = None
+
+    def log_message(self, format: str, *args: Any) -> None:
+        # Suppress noisy standard HTTP access logging to keep terminal clean
+        pass
+
+    def _send_json(self, data: Any, status: int = 200) -> None:
+        raw = json.dumps(data, indent=2, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _send_html(self, html_str: str, status: int = 200) -> None:
+        raw = html_str.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_OPTIONS(self) -> None:
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.end_headers()
+
+    def do_GET(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        query = urllib.parse.parse_qs(parsed.query)
+
+        if path in ("/", "/index.html"):
+            html_page = _generate_study_dock_html()
+            self._send_html(html_page)
+            return
+
+        if not self.store:
+            self._send_json({"error": "Store not bound"}, 500)
+            return
+
+        with self.store.lock():
+            self.store.ensure_initialized()
+            today_str = current_date().isoformat()
+
+            if path == "/api/status":
+                status = cmd_status(self.store, argparse.Namespace())
+                self._send_json(status)
+                return
+
+            if path == "/api/topics":
+                topics_list = []
+                for s in self.store.list_topic_slugs():
+                    try:
+                        t = self.store.load_topic(s)
+                        nodes = [n for n in t.get("nodes", []) if not n.get("archived")]
+                        node_map = {n["id"]: n for n in nodes}
+                        due_count = 0
+                        mastered_count = 0
+                        unlocked_new_count = 0
+                        for n in nodes:
+                            fsrs = FSRSState.from_dict(n.get("fsrs"))
+                            credited = DAGEngine.is_node_credited(n)
+                            if credited and fsrs.due and fsrs.due <= today_str:
+                                due_count += 1
+                            if credited and n.get("state") == "review" and fsrs.reps > 0:
+                                mastered_count += 1
+                            elif not credited and DAGEngine.are_prerequisites_met(n, node_map):
+                                unlocked_new_count += 1
+
+                        topics_list.append({
+                            "slug": s,
+                            "title": t.get("title") or s,
+                            "domain": t.get("domain", "General"),
+                            "nodes_count": len(nodes),
+                            "due_count": due_count,
+                            "mastered_count": mastered_count,
+                            "unlocked_new_count": unlocked_new_count,
+                        })
+                    except Exception:
+                        continue
+                self._send_json({"ok": True, "topics": topics_list})
+                return
+
+            if path == "/api/topic":
+                slugs = query.get("slug") or query.get("topic")
+                if not slugs:
+                    self._send_json({"error": "Missing slug query parameter"}, 400)
+                    return
+                slug = slugs[0]
+                try:
+                    t = self.store.load_topic(slug)
+                    nodes = [n for n in t.get("nodes", []) if not n.get("archived")]
+                    node_map = {n["id"]: n for n in nodes}
+                    enriched_nodes = []
+                    for n in nodes:
+                        nd = dict(n)
+                        fsrs = FSRSState.from_dict(nd.get("fsrs"))
+                        credited = DAGEngine.is_node_credited(nd)
+                        is_due = bool(credited and fsrs.due and fsrs.due <= today_str)
+                        is_unlocked = bool(not credited and DAGEngine.are_prerequisites_met(nd, node_map))
+                        is_mastered = bool(credited and nd.get("state") == "review" and fsrs.reps > 0)
+                        nd["is_due"] = is_due
+                        nd["is_unlocked"] = is_unlocked
+                        nd["is_mastered"] = is_mastered
+                        nd["stability"] = fsrs.s
+                        nd["due"] = fsrs.due
+                        nd["reps"] = fsrs.reps
+                        enriched_nodes.append(nd)
+
+                    t_copy = dict(t)
+                    t_copy["nodes"] = enriched_nodes
+                    self._send_json({"ok": True, "topic": t_copy})
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, 404)
+                return
+
+            if path == "/api/node":
+                slugs = query.get("topic") or query.get("slug")
+                node_ids = query.get("node") or query.get("id")
+                if not slugs or not node_ids:
+                    self._send_json({"error": "Missing topic or node parameter"}, 400)
+                    return
+                t_slug = slugs[0]
+                n_id = node_ids[0]
+                try:
+                    t = self.store.load_topic(t_slug)
+                    nodes = [n for n in t.get("nodes", []) if not n.get("archived")]
+                    node_map = {n["id"]: n for n in nodes}
+                    found = None
+                    for n in nodes:
+                        if n.get("id") == n_id:
+                            nd = dict(n)
+                            fsrs = FSRSState.from_dict(nd.get("fsrs"))
+                            credited = DAGEngine.is_node_credited(nd)
+                            nd["is_due"] = bool(credited and fsrs.due and fsrs.due <= today_str)
+                            nd["is_unlocked"] = bool(not credited and DAGEngine.are_prerequisites_met(nd, node_map))
+                            nd["is_mastered"] = bool(credited and nd.get("state") == "review" and fsrs.reps > 0)
+                            nd["stability"] = fsrs.s
+                            nd["due"] = fsrs.due
+                            nd["reps"] = fsrs.reps
+                            nd["topic_slug"] = t_slug
+                            nd["topic_title"] = t.get("title") or t_slug
+                            nd["action"] = "review" if nd["is_due"] else ("encode" if nd["is_unlocked"] else "inspect")
+                            found = nd
+                            break
+                    if found:
+                        self._send_json({"ok": True, "node": found})
+                    else:
+                        self._send_json({"error": f"Node {n_id} not found in {t_slug}"}, 404)
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, 500)
+                return
+
+            if path == "/api/next":
+                slugs = query.get("slug") or query.get("topic")
+                slug = slugs[0] if slugs else None
+                mode = query.get("mode", ["all"])[0]
+                due_only = (mode == "practice")
+                try:
+                    res = cmd_next(self.store, argparse.Namespace(topic=slug, frontier_of=None, due=due_only, interleave=False))
+                    next_item = res.get("next")
+
+                    if mode == "learn" and res.get("unlocked_new"):
+                        next_item = res["unlocked_new"][0]
+
+                    enriched_node = None
+                    if next_item:
+                        t_slug = next_item.get("topic") or slug
+                        n_id = next_item.get("node") or next_item.get("id")
+                        if t_slug and n_id and self.store.state_path("topics", f"{t_slug}.json").exists():
+                            t_obj = self.store.load_topic(t_slug)
+                            nodes = [n for n in t_obj.get("nodes", []) if not n.get("archived")]
+                            node_map = {n["id"]: n for n in nodes}
+                            for nd in nodes:
+                                if nd.get("id") == n_id:
+                                    enriched_node = dict(nd)
+                                    fsrs = FSRSState.from_dict(nd.get("fsrs"))
+                                    credited = DAGEngine.is_node_credited(nd)
+                                    enriched_node["is_due"] = bool(credited and fsrs.due and fsrs.due <= today_str)
+                                    enriched_node["is_unlocked"] = bool(not credited and DAGEngine.are_prerequisites_met(nd, node_map))
+                                    enriched_node["is_mastered"] = bool(credited and nd.get("state") == "review" and fsrs.reps > 0)
+                                    enriched_node["stability"] = fsrs.s
+                                    enriched_node["due"] = fsrs.due
+                                    enriched_node["reps"] = fsrs.reps
+                                    enriched_node["topic_slug"] = t_slug
+                                    enriched_node["topic_title"] = t_obj.get("title") or t_slug
+                                    enriched_node["action"] = next_item.get("action", "encode")
+                                    if next_item.get("probe"):
+                                        enriched_node["probe"] = next_item["probe"]
+                                    break
+                        if not enriched_node:
+                            enriched_node = next_item
+                            enriched_node["id"] = enriched_node.get("node") or enriched_node.get("id")
+
+                    self._send_json({
+                        "ok": True,
+                        "next": enriched_node,
+                        "node": enriched_node,
+                        "action": enriched_node.get("action") if enriched_node else None,
+                        "due_count": res.get("due_count", 0),
+                        "due": res.get("due", []),
+                        "unlocked_new_count": res.get("unlocked_new_count", 0),
+                        "unlocked_new": res.get("unlocked_new", []),
+                    })
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, 500)
+                return
+
+            if path == "/api/stash":
+                stashes = self.store.read_jsonl("stash.jsonl")
+                self._send_json({"ok": True, "stashes": stashes})
+                return
+
+        self._send_json({"error": f"Not found: {path}"}, 404)
+
+    def do_POST(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        if not self.store:
+            self._send_json({"error": "Store not bound"}, 500)
+            return
+
+        try:
+            content_len = int(self.headers.get("Content-Length", 0))
+            body_bytes = self.rfile.read(content_len) if content_len > 0 else b"{}"
+            body = json.loads(body_bytes.decode("utf-8"))
+        except Exception as exc:
+            self._send_json({"error": f"Invalid JSON payload: {exc}"}, 400)
+            return
+
+        with self.store.lock():
+            self.store.ensure_initialized()
+            if path == "/api/stash":
+                try:
+                    t_slug = body.get("topic")
+                    n_id = body.get("node")
+                    node_obj = None
+                    if t_slug and self.store.state_path("topics", f"{t_slug}.json").exists():
+                        t_data = self.store.load_topic(t_slug)
+                        node_obj = next((n for n in t_data.get("nodes", []) if n.get("id") == n_id), None)
+                    rec = StashEngine.create_record(body, node_lookup=node_obj)
+                    stash_rows = self.store.read_jsonl("stash.jsonl")
+                    rec_dict = rec.to_dict()
+                    stash_rows.append(rec_dict)
+                    self.store.write_jsonl(stash_rows, "stash.jsonl")
+                    self._send_json({
+                        "ok": True,
+                        "sid": rec_dict["sid"],
+                        "stash_sha256": rec_dict["stash_sha256"],
+                        "pending": len(stash_rows),
+                        "record": rec_dict,
+                    })
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, 400)
+                return
+
+            if path == "/api/canvas":
+                t_slug = body.get("topic")
+                try:
+                    if t_slug:
+                        t_data = self.store.load_topic(t_slug)
+                        p = MDCompiler.compile_topic_canvas(self.store, t_data, dest_folder="04 - Permanent/Visualizations/Canvases")
+                    else:
+                        p = MDCompiler.compile_world_model_canvas(self.store, dest_folder="04 - Permanent/Visualizations/Canvases")
+                    self._send_json({"ok": True, "canvas_path": str(p)})
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, 500)
+                return
+
+            if path == "/api/topic/create":
+                title = body.get("title", "").strip()
+                domain = body.get("domain", "General").strip()
+                goal = body.get("goal", "").strip()
+                slug = body.get("slug", "").strip() or VaultGate.sanitize_title(title).lower().replace(" ", "-")
+                if not title:
+                    self._send_json({"error": "Title is required"}, 400)
+                    return
+                try:
+                    if self.store.state_path("topics", f"{slug}.json").exists():
+                        self._send_json({"error": f"Topic '{slug}' already exists"}, 409)
+                        return
+                    new_topic = {
+                        "slug": slug,
+                        "title": title,
+                        "domain": domain,
+                        "goal": goal,
+                        "nodes": [],
+                        "created_at": current_date().isoformat(),
+                    }
+                    self.store.save_topic(new_topic)
+                    p = MDCompiler.compile_topic_canvas(self.store, new_topic, dest_folder="04 - Permanent/Visualizations/Canvases")
+                    self._send_json({"ok": True, "topic": new_topic, "canvas_path": str(p)})
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, 500)
+                return
+
+            if path == "/api/sync":
+                t_slug = body.get("topic")
+                try:
+                    report = cmd_sync(self.store, argparse.Namespace(topic=t_slug, dry_run=False, no_anki=True))
+                    self._send_json(report)
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, 500)
+                return
+
+        self._send_json({"error": f"Not found: {path}"}, 404)
+
+
+def cmd_ui(store: StateStore, args: argparse.Namespace) -> Dict[str, Any]:
+    """
+    RFC-002: Launches air-gapped local loopback Study Dock companion (HTML/KaTeX/Audio).
+    Strictly loopback-only (127.0.0.1).
+    """
+    host = getattr(args, "host", "127.0.0.1") or "127.0.0.1"
+    port = int(getattr(args, "port", 7654) or 7654)
+    no_browser = bool(getattr(args, "no_browser", False))
+
+    VaultGate.validate_loopback_url(f"http://{host}:{port}/")
+
+    MnemosyneStudyDockHandler.store = store
+    server = http.server.HTTPServer((host, port), MnemosyneStudyDockHandler)
+    url = f"http://{host}:{port}/"
+
+    print(f"Mnemosyne Study Dock running at: {url}")
+    print("Press Ctrl+C to stop.")
+
+    if not no_browser and os.environ.get("MNEMOSYNE_NO_BROWSER", "0") != "1":
+        try:
+            webbrowser.open(url)
+        except Exception:
+            pass
+
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nStopping Mnemosyne Study Dock.")
+    finally:
+        server.server_close()
+
+    return {"ok": True, "url": url}
+
+
 def cmd_doctor(store: StateStore, args: argparse.Namespace) -> Dict[str, Any]:
     """
     RFC §4.4.2: Inspects state & vault health and, when --repair is passed,
@@ -6301,7 +8323,7 @@ def cmd_selftest(_store: StateStore, _args: argparse.Namespace) -> Dict[str, Any
                     "airgap",
                 )
 
-    for forbidden_mod in ("subprocess", "socket", "http", "requests", "sympy", "numpy", "sqlite3"):
+    for forbidden_mod in ("subprocess", "socket", "requests", "sympy", "numpy", "sqlite3"):
         check(forbidden_mod not in imported_modules, f"Forbidden module {forbidden_mod} not imported", "airgap")
 
     # --------------------------------------------------------------------------
@@ -6795,11 +8817,34 @@ def cmd_selftest(_store: StateStore, _args: argparse.Namespace) -> Dict[str, Any
             expected_env_keys = {
                 "sid", "stash_sha256", "topic", "node", "kind", "event_kind",
                 "node_kind", "claim", "probe", "rubric", "production",
-                "produced", "production_clipped", "confidence",
+                "produced", "production_clipped", "confidence", "thinking",
             }
             check(set(env_5.keys()) == expected_env_keys, "export-assessor emits exact zero-context key whitelist", "stash_receipt")
             for forbidden_k in ("fsrs", "s", "d", "due", "unconditional_truth", "motivated_discovery", "gold_grade"):
                 check(forbidden_k not in env_5, f"export-assessor strips {forbidden_k}", "stash_receipt")
+
+            # RFC-002: Think-Out-Loud protocol verification
+            stash_thinking_res = cmd_stash(
+                store,
+                argparse.Namespace(
+                    action="add",
+                    file=None,
+                    json=json.dumps({
+                        "topic": "consensus-raft",
+                        "node": "step-1",
+                        "production": "Nodes form quorums of size > N/2.",
+                        "thinking": "Because two strict majorities must intersect at least at one node by the pigeonhole principle.",
+                        "confidence": 4,
+                        "kind": "encode",
+                        "produced": True,
+                    }),
+                ),
+            )
+            check(stash_thinking_res["ok"] is True, "stash add with thinking succeeds", "stash_receipt")
+            sid_th = stash_thinking_res["sid"]
+            env_th = cmd_stash(store, argparse.Namespace(action="export-assessor", sid=sid_th, out=None))
+            check(env_th.get("thinking") == "Because two strict majorities must intersect at least at one node by the pigeonhole principle.", "Thinking field preserved in export-assessor envelope", "stash_receipt")
+            cmd_stash(store, argparse.Namespace(action="pop", sid=sid_th))
 
             # Tampered stash_sha256 in receipt -> Exit Code 1 & stash untouched
             check_raises(
@@ -6975,6 +9020,29 @@ def cmd_selftest(_store: StateStore, _args: argparse.Namespace) -> Dict[str, Any
             check(moc_file.is_file(), "Topic MoC.md created in 00 - Maps of Content/", "md_sync")
             moc_text = moc_file.read_text(encoding="utf-8")
             check("flowchart TD" in moc_text and "✅" in moc_text and "🔒" in moc_text, "MoC contains Mermaid DAG and mastery badges", "md_sync")
+
+            # RFC-002: Native Obsidian Canvas verification
+            canvas_file = test_vault / "04 - Permanent" / "Visualizations" / "Canvases" / "Raft Distributed Consensus.canvas"
+            check(canvas_file.is_file(), "Topic .canvas created in 04 - Permanent/Visualizations/Canvases/", "md_sync")
+            canvas_data = json.loads(canvas_file.read_text(encoding="utf-8"))
+            check("nodes" in canvas_data and "edges" in canvas_data, "Canvas has nodes and edges", "md_sync")
+            check(any(n.get("type") == "group" for n in canvas_data["nodes"]), "Canvas contains cluster group", "md_sync")
+            check(any("Consensus Step 5" in n.get("text", "") for n in canvas_data["nodes"]), "Canvas contains node text card", "md_sync")
+            check(len(canvas_data["edges"]) >= 4, "Canvas contains prerequisite edges", "md_sync")
+
+            # RFC-002: World Model Canvas verification
+            cv_res = cmd_canvas(store, argparse.Namespace(topic=None, global_model=True, all=True))
+            check(cv_res["ok"] is True, "cmd_canvas succeeds", "md_sync")
+            wm_file = test_vault / "04 - Permanent" / "Visualizations" / "Canvases" / "Mnemosyne World Model.canvas"
+            check(wm_file.is_file(), "Mnemosyne World Model.canvas created in 04 - Permanent/Visualizations/Canvases/", "md_sync")
+            wm_data = json.loads(wm_file.read_text(encoding="utf-8"))
+            check(len(wm_data["nodes"]) > 0, "World model canvas has nodes", "md_sync")
+
+            # RFC-002: Study Dock companion HTML verification
+            dock_html = _generate_study_dock_html()
+            check("Mnemosyne — Study Dock" in dock_html, "Study dock HTML contains title", "md_sync")
+            check("Think Out Loud" in dock_html, "Study dock HTML contains Think Out Loud area", "md_sync")
+            check("toggleDictation()" in dock_html, "Study dock HTML contains dictation handler", "md_sync")
 
             note5_file = test_vault / "04 - Permanent" / "Consensus Step 5.md"
             check(note5_file.is_file(), "Compiled note exists in 04 - Permanent/", "md_sync")
@@ -7483,6 +9551,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_sh.add_argument("--topic", "-t", default=None, help="Topic slug")
     p_sh.add_argument("--node", "-n", default=None, help="Node ID")
     p_sh.add_argument("--production", default=None, help="Learner production text")
+    p_sh.add_argument("--thinking", default=None, help="Learner think-out-loud reasoning text")
     p_sh.add_argument("--probe", default=None, help="Probe question")
     p_sh.add_argument("--claim", default=None, help="Core claim")
     p_sh.add_argument("--confidence", type=int, default=None, help="Pre-feedback confidence (1..4)")
@@ -7564,6 +9633,21 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_rp.add_argument("--topic", "-t", default=None, help="Filter by topic slug")
     p_rp.add_argument("--out", "-o", default=None, help="Custom output HTML file path")
 
+    # canvas
+    p_cv = sub.add_parser("canvas", help="Compile Obsidian-native .canvas knowledge graph files")
+    p_cv.add_argument("--topic", "-t", default=None, help="Filter by topic slug")
+    p_cv.add_argument("--dest", default="04 - Permanent/Visualizations/Canvases", help="Vault destination folder")
+    p_cv.add_argument("--global", dest="global_model", action="store_true", help="Compile unified World Model canvas")
+    p_cv.add_argument("--all", action="store_true", help="Compile all topic canvases and World Model canvas")
+
+    # ui / dock
+    for ui_cmd in ("ui", "dock"):
+        p_ui = sub.add_parser(ui_cmd, help="Launch air-gapped local loopback Study Dock companion (HTML/KaTeX/Audio)")
+        p_ui.add_argument("--port", "-p", type=int, default=7654, help="Port to bind (default 7654)")
+        p_ui.add_argument("--host", default="127.0.0.1", help="Loopback host to bind (default 127.0.0.1)")
+        p_ui.add_argument("--topic", "-t", default=None, help="Initial topic slug")
+        p_ui.add_argument("--no-browser", dest="no_browser", action="store_true", help="Do not automatically open default browser")
+
     # doctor
     p_dc = sub.add_parser("doctor", help="Audit ledger integrity and optionally replay receipts (--repair)")
     p_dc.add_argument("--repair", action="store_true", help="Reconstruct topic FSRS states from append-only receipt logs")
@@ -7624,6 +9708,9 @@ COMMAND_DISPATCH: Dict[str, Callable[[StateStore, argparse.Namespace], Any]] = {
     "assessor-audit": cmd_calibrate,
     "gold": cmd_calibrate,
     "report": cmd_report,
+    "canvas": cmd_canvas,
+    "ui": cmd_ui,
+    "dock": cmd_ui,
     "doctor": cmd_doctor,
     "edit-node": cmd_edit_node,
     "model": cmd_model,

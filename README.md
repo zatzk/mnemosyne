@@ -144,6 +144,7 @@ python3 scripts/mnemosyne.py doctor
 | **`00 - Maps of Content/<Topic> MoC.md`** | Auto-synthesized Topic Maps of Content with Mermaid dependency graphs (`✅`, `🔄`, `🔒`) and `[[Wikilinks]]`. |
 | **`02 - Areas/<Domain>/<Topic>/<Node Title>.md`** *(or `02 - Areas/<Domain>/`)* | **Graduated Domain Notes (`status: permanent`):** Auto-graduated from `05 - Fleeting/mnemosyne/<Topic>/` once `score >= 3` (`review` state) when `note_target: "02 - Areas"`. Eligible for `sync-anki`. |
 | **`04 - Permanent/<Node Title>.md`** | **Graduated Evergreen Notes (`status: permanent`):** Auto-graduated from `05 - Fleeting/mnemosyne/<Topic>/` once `score >= 3` (`review` state) when `note_target: "04 - Permanent"`. Eligible for `sync-anki`. |
+| **`04 - Permanent/Visualizations/Canvases/<Topic>.canvas`** | **Native Obsidian Canvas (RFC-002):** Interactive visual knowledge graph with topological layered layout, KaTeX math cards, mastery status badges (`✅`, `🔄`, `🎯`, `🔒`), and multi-premise prerequisite hyperedges. |
 | **`99 - Meta/00 - Templates/`** | Read-only note templates. |
 | **`99 - Meta/attachments/`** | Verified `.svg` diagrams, interactive `-explorable.html` files, and `report.html`. |
 | **`99 - Meta/mnemosyne-state/`** | Authoritative JSON/JSONL ledger (`learner-model.json`, `topics/*.json`, `receipts/*.jsonl`, `stash.jsonl`, `misconceptions.json`, `experiments.json`, `conflicts/`). |
@@ -240,7 +241,7 @@ python3 scripts/mnemosyne.py next [--topic <slug>] [--frontier-of <node_id>]
 python3 scripts/mnemosyne.py due [--interleave] [--topic <slug>] [--cap <N>]
 
 # 4. Claim-Check Stash & Blind Assessor Receipt Settlement
-python3 scripts/mnemosyne.py stash add --file /tmp/production.json
+python3 scripts/mnemosyne.py stash add --file /tmp/production.json [--thinking "<causal reasoning>"]
 python3 scripts/mnemosyne.py stash count
 python3 scripts/mnemosyne.py stash list
 python3 scripts/mnemosyne.py stash export-assessor --sid <SID> [--out /tmp/envelope.json]
@@ -256,7 +257,11 @@ python3 scripts/mnemosyne.py sync-sr
 python3 scripts/mnemosyne.py sync-anki [--topic <slug>] [--anki-url http://127.0.0.1:8765] [--strict] [--dry-run]
 python3 scripts/mnemosyne.py synthesize [--topic <slug> | --all]
 
-# 7. Coach Telemetry, Calibration Refit, Gold Audit & HTML Report
+# 7. Native Obsidian Canvas Knowledge Graph & Local Loopback Study Dock (RFC-002)
+python3 scripts/mnemosyne.py canvas [--dest "04 - Permanent/Visualizations/Canvases"] [--topic <slug>] [--global] [--all]
+python3 scripts/mnemosyne.py ui [--port 7654] [--topic <slug>] [--no-browser]
+
+# 8. Coach Telemetry, Calibration Refit, Gold Audit & HTML Report
 python3 scripts/mnemosyne.py status [--topic <slug>]
 python3 scripts/mnemosyne.py stats
 python3 scripts/mnemosyne.py retention
@@ -315,7 +320,24 @@ You can review due notes across three surfaces—all three stay bi-directionally
   2. Review your cards on Anki Desktop, AnkiMobile, or AnkiDroid.
   3. Next time Anki Desktop is open and you run `/review`, `/synthesize`, `/coach`, or `python3 scripts/mnemosyne.py sync-anki`, Mnemosyne pulls your Anki reviews via `getReviewsOfCards`, logs `"anki"` receipts, and updates both `fsrs_*` and `sr-due`/`sr-interval`/`sr-ease` in your Obsidian notes.
 
-#### 4. Deep Learning Session (`25–45 min` — `/learn` & `/visualize`)
+#### 4. Desktop Study Dock & Native Obsidian Canvas (`python3 scripts/mnemosyne.py ui`)
+For an interactive desktop-class learning experience modeled after LearnHarness, run:
+```bash
+python3 scripts/mnemosyne.py ui [--port 7654]
+```
+This launches a zero-dependency, air-gapped local loopback companion (`127.0.0.1:7654`) with:
+- **Left Sidebar & Session Switching:** Filter topics across `All`, `Teaching` (frontier concepts), and `Practice` (FSRS spaced reviews). Create new curriculum topics directly with the `+ New Topic` dialog.
+- **Horizontal Curriculum Step Rail:** A sequential breadcrumb rail displays every step in the topic (`1. Step ✅`, `2. Step 🔄`, `3. Step 🎯`, `4. Step 🔒`). Click **any** step to load that concept's dossier instantly.
+- **Epistemological Study Dock:**
+  - **Purple Card:** Immutable **Unconditional Truth** invariant claim.
+  - **Blue Card:** Contextual **Motivated Discovery** causal mechanics.
+  - **Think Out Loud & Dictation:** A dedicated reasoning box with integrated Web Speech API **`🎤 Dictate`** for vocalizing your thought process.
+  - **4-Band Confidence Rail:** Record calibrated meta-cognition (`1: Guessing` to `4: Certain`).
+  - **Direct Obsidian Link:** Click `📄 Open in Obsidian` to inspect the compiled markdown note in `04 - Permanent/`.
+- **Right Inspector & Minimap:** Visual SVG topological DAG where clicking nodes jumps directly to that concept.
+- **Native Obsidian Canvas:** Click **`🎨 Canvas`** or run `python3 scripts/mnemosyne.py canvas` to compile interactive `.canvas` visual knowledge graphs directly into `04 - Permanent/Visualizations/Canvases/<Topic>.canvas`.
+
+#### 5. Deep Learning Session (`25–45 min` — `/learn` & `/visualize`)
 When you want to learn a new topic or advance on an existing curriculum:
 
 1. **Start `/learn`:**
@@ -479,7 +501,20 @@ $MNEMOSYNE sync-anki --topic binary-search --dry-run
 cat "$TUTORIAL_VAULT/02 - Areas/Computer Science/Monotonic Predicate Partition.md"
 ```
 
-#### Step 5: Verify Math / Algorithmic Expressions & Cleanup Sandbox
+#### Step 5: Compile Native Obsidian Canvases & Launch the Desktop Study Dock
+Generate an Obsidian-native `.canvas` knowledge graph with topological layered layout and preview the Study Dock companion:
+```bash
+# 1. Compile all topic canvases into 04 - Permanent/Visualizations/Canvases/
+$MNEMOSYNE canvas --dest "04 - Permanent/Visualizations/Canvases" --all
+
+# 2. Inspect generated canvas in the vault
+ls -la "$TUTORIAL_VAULT/04 - Permanent/Visualizations/Canvases/"
+
+# 3. Launch the zero-dependency Study Dock (HTML/KaTeX/Web Speech API)
+# $MNEMOSYNE ui --port 7654
+```
+
+#### Step 6: Verify Math / Algorithmic Expressions & Cleanup Sandbox
 ```bash
 # Test the restricted AST math verifier & slip detector
 $MNEMOSYNE verify-expr --expected "n*(n-1)/2" --actual "0.5*n**2 - 0.5*n" --vars n

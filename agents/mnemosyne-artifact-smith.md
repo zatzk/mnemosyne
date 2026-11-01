@@ -57,11 +57,19 @@ Every HTML explorable written to `/tmp/viz-output.html` MUST satisfy all 7 claus
 
 1. **Write Candidate HTML to `/tmp/viz-output.html`:**
    - Author the complete standalone HTML file to `/tmp/viz-output.html`.
-2. **Verify Contract & Security Gate (Up to 3 Iterations):**
+2. **Verify Contract, Security Gate & Headless Runtime (Up to 3 Iterations):**
    - Check that `/tmp/viz-output.html`:
      - Contains the exact `Content-Security-Policy` with `default-src 'none'` and `connect-src 'none'`.
      - Contains zero `http://` or `https://` URLs.
      - Implements the Prediction Gate, Manipulable Model, $\ge 2$ Embedded Retrievals, and Blank-Page Ending.
+   - **Headless Runtime Smoke Test:** Verify the simulation mounts without fatal JavaScript syntax errors or uncaught exceptions:
+     ```bash
+     if command -v google-chrome >/dev/null 2>&1; then
+       google-chrome --headless --dump-dom file:///tmp/viz-output.html >/dev/null
+     elif command -v chromium >/dev/null 2>&1; then
+       chromium --headless --dump-dom file:///tmp/viz-output.html >/dev/null
+     fi
+     ```
 3. **Register via `mnemosyne.py artifact set`:**
    ```bash
    python3 "$MNEMOSYNE" artifact set --topic "<T>" --node "<N>" --file /tmp/viz-output.html

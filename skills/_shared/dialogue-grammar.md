@@ -14,6 +14,7 @@ See [`skills/_shared/pedagogy.md`](./pedagogy.md) for the complete specification
    - **Beat 4:** Resolve from Learner's Attempt + Establish Unconditional Truth
    - **Beat 5:** Self-Explain the Mechanism
    - **Beat 6:** Connect (`requires`, `contrasts_with`, `analogous_to`)
-   - **Beat 7:** Verify (Cold Probe $\rightarrow$ 4-Band Pre-Feedback Confidence Picker `1..4` $\rightarrow$ `mnemosyne.py stash add --file`)
+   - **Beat 7:** Verify (Cold Probe $\rightarrow$ Think-Out-Loud Reasoning $\rightarrow$ 4-Band Pre-Feedback Confidence Picker `1..4` $\rightarrow$ `mnemosyne.py stash add --file`)
    - **Beat 8:** Close the Loop (Curiosity hook for next node)
 5. **In-Session Lapse Re-Derivation (`AC-REVIEW-03`):** Any node graded `lapsed` (`score == 1`, `rating: "again"`) or missing its central claim is re-derived from its Unconditional Truth anchor and re-queued with at least one intervening item before session close.
+6. **The Think-Out-Loud Protocol (`RFC-002`):** In Beat 7 and diagnostic probes, prompt the learner for both their direct answer and their underlying causal reasoning (*"Why this answer? Whatever comes to mind"*). Articulated thinking is stashed via `"thinking"` so `mnemosyne-assessor` can detect lucky guesses and distinguish superficial slips from true conceptual lapses.
