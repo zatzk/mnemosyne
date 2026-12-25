@@ -92,12 +92,13 @@ Before teaching, locate the exact boundary of the learner's existing understandi
    - **Solid Answer (`produced: true`, criteria met):**
      - Raise `floor` to this node.
      - Stash the response with `"event_kind": "pretest"` (`python3 "$MNEMOSYNE" stash add --file /tmp/mnemosyne-pretest.json`) so verified prior mastery is credited via receipt (`RN-01`).
+     - `probe <topic> <node> pass` alone gives *provisional* credit: it unlocks the next nodes and books a first blind check (`action: "verify"` in `next`), but earns no receipt and graduates nothing.
      - Jump **sharply upward** to the midpoint of the remaining upper chain.
    - **Miss / Gap (`produced: false` or criteria missed):**
      - Lower `ceiling` to this node (reassure flatly: *"Good—locating the exact frontier before exposition triggers the pretesting effect"*).
      - Narrow downward to pin the exact edge between `floor` and `ceiling`.
 4. **Termination Conditions:**
-   - **`floor == top`:** The entire prerequisite strand is already mastered and credited via `pretest` receipts.
+   - **`floor == top`:** The entire prerequisite strand is already known. Nodes graded through `pretest` receipts are learned; the rest are provisional until their first blind check.
    - **`ceiling == root`:** Foundational gap identified; anchor the teaching plan at the root node's **Unconditional Truth**.
    - **Adjacent `floor` and `ceiling`:** The teaching frontier starts immediately at `ceiling`.
 
@@ -108,7 +109,7 @@ Before teaching, locate the exact boundary of the learner's existing understandi
 Before starting node exposition, present the concise **2-Part Plan Checkpoint** and wait for the learner's explicit go-ahead:
 
 1. **Prose Approach (2–4 sentences):** State where their prerequisite floor sits, which root Unconditional Truths we will anchor on first, and the motivated path to their goal.
-2. **Mermaid Dependency Map:** Render a clean ```` ```mermaid ```` `flowchart TD` showing the DAG from the Unconditional Truth roots (`✅` credited via pretest, `🎯` active frontier, `🔒` downstream target) down to the terminal goal.
+2. **Mermaid Dependency Map:** Render a clean ```` ```mermaid ```` `flowchart TD` showing the DAG from the Unconditional Truth roots (`✅` learned via a blind `pretest` grade, `🔄` provisional, `🎯` active frontier, `🔒` downstream target) down to the terminal goal.
 3. **Wait for Go-Ahead:** Do not begin Step 4 until the learner confirms the plan (or adjusts scope via `add-topic --replace` / `--extend`).
 
 ---
@@ -185,7 +186,7 @@ At the end of the node (or session batch):
    ```bash
    python3 "$MNEMOSYNE" receipt --file /tmp/mnemosyne-verdict.json
    ```
-   - `mnemosyne.py receipt` verifies `sid` + `stash_sha256`, applies the FSRS-4.5 transition anchored to `captured_at`, appends to `99 - Meta/mnemosyne-state/receipts/<slug>.jsonl`, and drains the settled entry from `stash.jsonl`.
+   - `mnemosyne.py receipt` requires a sealed stash entry with matching `sid` + `stash_sha256` (a score with no sealed answer behind it is rejected), applies the FSRS-4.5 transition anchored to `captured_at`, appends to `99 - Meta/mnemosyne-state/receipts/<slug>.jsonl`, and drains the settled entry from `stash.jsonl`.
 4. **Handle Misconceptions, `probe_gap`, or Lapses (`score <= 2`):**
    - **If `misconception` / `misconceptions` is non-empty:** Log via `python3 "$MNEMOSYNE" misconception add --topic "<slug>" --node "<node_id>" --file /tmp/mnemosyne-misconception.json`.
    - **If `probe_gap` is non-empty (`RN-06`):** Inform the learner plainly that the rubric criterion was unasked by the probe, keep the honest grade, and immediately repair the node's `probe` or `rubric` via `python3 "$MNEMOSYNE" edit-node --topic "<slug>" --node "<node_id>" --file /tmp/mnemosyne-repair.json`.

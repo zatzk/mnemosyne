@@ -147,7 +147,7 @@ python3 scripts/mnemosyne.py doctor
 | **`04 - Permanent/Visualizations/Canvases/<Topic>.canvas`** | **Native Obsidian Canvas (RFC-002):** Interactive visual knowledge graph with topological layered layout, KaTeX math cards, mastery status badges (`✅`, `🔄`, `🎯`, `🔒`), and multi-premise prerequisite hyperedges. |
 | **`99 - Meta/00 - Templates/`** | Read-only note templates. |
 | **`99 - Meta/attachments/`** | Verified `.svg` diagrams, interactive `-explorable.html` files, and `report.html`. |
-| **`99 - Meta/mnemosyne-state/`** | Authoritative JSON/JSONL ledger (`learner-model.json`, `topics/*.json`, `receipts/*.jsonl`, `stash.jsonl`, `misconceptions.json`, `experiments.json`, `conflicts/`). |
+| **`99 - Meta/mnemosyne-state/`** | Authoritative JSON/JSONL ledger (`learner-model.json`, `topics/*.json`, `receipts/*.jsonl`, `stash.jsonl`, `misconceptions.json`, `experiments.json`, `conflicts/`). It holds your answers and scores, so the local copy in this repository (`state/`) is git-ignored. |
 | **`.git/`**, **`.obsidian/`** | **INVIOLABLE SANCTUARY — Hard Exit Code `2` on any access attempt.** |
 
 ### Full Zettelkasten Graduation Lifecycle
@@ -329,11 +329,13 @@ This launches a zero-dependency, air-gapped local loopback companion (`127.0.0.1
 - **Left Sidebar & Session Switching:** Filter topics across `All`, `Teaching` (frontier concepts), and `Practice` (FSRS spaced reviews). Create new curriculum topics directly with the `+ New Topic` dialog.
 - **Horizontal Curriculum Step Rail:** A sequential breadcrumb rail displays every step in the topic (`1. Step ✅`, `2. Step 🔄`, `3. Step 🎯`, `4. Step 🔒`). Click **any** step to load that concept's dossier instantly.
 - **Epistemological Study Dock:**
-  - **Purple Card:** Immutable **Unconditional Truth** invariant claim.
-  - **Blue Card:** Contextual **Motivated Discovery** causal mechanics.
+  - **Question first:** The dock shows the probe and keeps the answer closed. It opens once your answer is graded, and closes again when the node is next due.
+  - **Purple Card:** Immutable **Unconditional Truth** invariant claim (once open).
+  - **Blue Card:** Contextual **Motivated Discovery** causal mechanics (once open).
   - **Think Out Loud & Dictation:** A dedicated reasoning box with integrated Web Speech API **`🎤 Dictate`** for vocalizing your thought process.
-  - **4-Band Confidence Rail:** Record calibrated meta-cognition (`1: Guessing` to `4: Certain`).
-  - **Direct Obsidian Link:** Click `📄 Open in Obsidian` to inspect the compiled markdown note in `04 - Permanent/`.
+  - **4-Band Confidence Rail:** Record calibrated meta-cognition (`1: Guessing` to `4: Certain`). Nothing is preselected, and you choose before you can commit.
+  - **Direct Obsidian Link:** Click `📄 Open in Obsidian` to inspect the compiled markdown note.
+- **Local only:** The server answers requests from its own page and refuses every other website or address.
 - **Right Inspector & Minimap:** Visual SVG topological DAG where clicking nodes jumps directly to that concept.
 - **Native Obsidian Canvas:** Click **`🎨 Canvas`** or run `python3 scripts/mnemosyne.py canvas` to compile interactive `.canvas` visual knowledge graphs directly into `04 - Permanent/Visualizations/Canvases/<Topic>.canvas`.
 
@@ -345,7 +347,7 @@ When you want to learn a new topic or advance on an existing curriculum:
    > `/learn "Storage Engines: B+Trees vs LSM-Trees"`
 2. **Curriculum DAG & Binary-Search Frontier Probing:**
    - `mnemosyne-curriculum-architect` builds a first-principles DAG (`99 - Meta/mnemosyne-state/topics/storage-engines.json`) and generates `00 - Maps of Content/Storage Engines MoC.md`.
-   - If the topic has prerequisites, `mnemosyne` runs **binary-search probing** (`next --frontier-of <target>`): pass a probe in the middle of the chain and all earlier prerequisites are auto-credited; miss it and it narrows down to the exact gap in $\le \lceil \log_2 N \rceil + 2$ questions.
+   - If the topic has prerequisites, `mnemosyne` runs **binary-search probing** (`next --frontier-of <target>`): pass a probe in the middle of the chain and it, plus everything before it, counts as **provisionally** known. That unlocks what comes next and books a first blind check in about 4 days, but writes no receipt and graduates no note. Miss it and the search narrows down to the exact gap in $\le \lceil \log_2 N \rceil + 2$ questions.
 3. **3Blue1Brown Motivated Discovery & Visuals (`/visualize`):**
    - You experience the concrete problem first (*Pain before Pill*), derive the pattern on a small concrete case, and state the **Unconditional Truth**.
    - Ask for **`/visualize`** at any point (or let `/learn` invoke it):
@@ -354,7 +356,7 @@ When you want to learn a new topic or advance on an existing curriculum:
      - **Interactive Parameter Exploration** $\rightarrow$ Offline CSP-locked HTML simulation in `99 - Meta/attachments/`.
 4. **Full Zettelkasten Graduation (`05 - Fleeting/mnemosyne/` $\rightarrow$ `02 - Areas/` & `04 - Permanent/` $\rightarrow$ Anki):**
    - **While in-progress (`score <= 2` or stashed draft):** Your study note is compiled into `05 - Fleeting/mnemosyne/<Topic>/<Node Title>.md` (`status: fleeting`) and held back from Anki until mastered. You can open it in Obsidian and add your own freeform thoughts outside `<!-- mnemosyne:start/end -->`.
-   - **Once mastered (`score >= 3`):** `mnemosyne` automatically **graduates** the note to `02 - Areas/<Domain>/<Topic>/<Node Title>.md` or `04 - Permanent/<Node Title>.md` (`status: permanent`), migrates 100% of your personal notes and YAML properties from the fleeting draft, updates `<Topic> MoC.md` from `🔄` to `✅`, deletes the fleeting draft, and promotes the graduated card to Anki via `sync-anki`.
+   - **Once mastered (a blind `score >= 3`; reviews you rate yourself in Obsidian or Anki keep that status but cannot earn it):** `mnemosyne` automatically **graduates** the note to `02 - Areas/<Domain>/<Topic>/<Node Title>.md` or `04 - Permanent/<Node Title>.md` (`status: permanent`), migrates 100% of your personal notes and YAML properties from the fleeting draft, updates `<Topic> MoC.md` from `🔄` to `✅`, deletes the fleeting draft, and promotes the graduated card to Anki via `sync-anki`.
 
 ---
 
@@ -392,7 +394,7 @@ cat << 'EOF' > /tmp/tutorial-dag.json
       "id": "monotonic-predicate",
       "title": "Monotonic Predicate Partition",
       "kind": "concept",
-      "prereqs": [],
+      "edges": {"requires": []},
       "unconditional_truth": "Binary search applies to any index space partitioned by a two-valued predicate P(i) where all False values precede all True values — sorted numbers are merely one special case.",
       "motivated_discovery": "Linear scan checks N elements because a general predicate gives only local information; monotonicity turns a single probe at mid into a global half-space elimination.",
       "claim": "Binary search requires a monotonic boolean transition F...FT...T, not necessarily numerical sorting.",
@@ -406,7 +408,7 @@ cat << 'EOF' > /tmp/tutorial-dag.json
       "id": "half-open-invariant",
       "title": "Half-Open Interval Termination",
       "kind": "procedure",
-      "prereqs": ["monotonic-predicate"],
+      "edges": {"requires": ["monotonic-predicate"]},
       "unconditional_truth": "For integer lo < hi, mid = lo + (hi - lo) // 2 satisfies lo <= mid < hi unconditionally, so updating lo = mid + 1 or hi = mid strictly shrinks (hi - lo) on every iteration.",
       "motivated_discovery": "Closed intervals [lo, hi] with hi = mid - 1 or lo = mid trap 2-element ranges [k, k+1] in an infinite loop because floor division rounds mid down to lo.",
       "claim": "Half-open bounds [lo, hi) with mid = lo + (hi - lo) // 2 and updates lo = mid + 1 / hi = mid guarantee termination without off-by-one traps.",

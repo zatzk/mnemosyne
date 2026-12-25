@@ -23,6 +23,7 @@ from datetime import date, datetime, timedelta, timezone
 from enum import Enum
 import hashlib
 import html
+import http.client
 import http.server
 import json
 import math
@@ -1534,11 +1535,48 @@ class DAGEngine:
         return list(candidates)
 
     @staticmethod
-    def is_node_credited(node: Dict[str, Any]) -> bool:
+    def is_node_attempted(node: Dict[str, Any]) -> bool:
+        """Answered or opened at least once. Says nothing about how well: see is_node_learned."""
         state = node.get("state", "new")
         fsrs = node.get("fsrs") or {}
         reps = int(as_finite_float(fsrs.get("reps"), 0.0) or 0)
         return state in ("learning", "review", "mastered") or reps > 0
+
+    @staticmethod
+    def is_node_learned(node: Dict[str, Any]) -> bool:
+        """True only while the node's last blind-graded recall stands at score >= 3."""
+        return node.get("state") in ("review", "mastered")
+
+    @staticmethod
+    def is_node_provisional(node: Dict[str, Any]) -> bool:
+        """Passed a frontier probe (or sits below one that was passed) but not blind-graded yet."""
+        return isinstance(node.get("provisional"), dict)
+
+    @classmethod
+    def unlocks_dependents(cls, node: Dict[str, Any]) -> bool:
+        return cls.is_node_learned(node) or cls.is_node_provisional(node)
+
+    @staticmethod
+    def next_node_state(prev_state: Any, score: int, *, blind: bool) -> str:
+        """
+        The single mastery rule: only a blind score >= 3 earns 'review' (learned). A partial
+        recall or a self-rated review (Obsidian SR, Anki) can keep that state, never earn it.
+        """
+        if score <= 1:
+            return "learning"
+        if blind and score >= 3:
+            return "review"
+        return "review" if prev_state in ("review", "mastered") else "learning"
+
+    @classmethod
+    def due_date(cls, node: Dict[str, Any]) -> Optional[str]:
+        """When the node next needs an answer, including the first blind check of a provisional node."""
+        due = (node.get("fsrs") or {}).get("due")
+        if due and cls.is_node_attempted(node):
+            return str(due)
+        if cls.is_node_provisional(node):
+            return node["provisional"].get("due")
+        return None
 
     @classmethod
     def are_prerequisites_met(
@@ -1547,7 +1585,7 @@ class DAGEngine:
         reqs = node.get("edges", {}).get("requires", [])
         for r in reqs:
             parent = by_id.get(r)
-            if parent and not parent.get("archived") and not cls.is_node_credited(parent):
+            if parent and not parent.get("archived") and not cls.unlocks_dependents(parent):
                 return False
         return True
 
@@ -1619,9 +1657,9 @@ class DAGEngine:
                 for req in by_id[curr].get("edges", {}).get("requires", []):
                     if req in by_id and req not in visited:
                         queue.append(req)
-            sub_ids = [nd["id"] for nd in nodes if nd["id"] in visited and not cls.is_node_credited(nd)]
+            sub_ids = [nd["id"] for nd in nodes if nd["id"] in visited and not cls.unlocks_dependents(nd)]
         else:
-            sub_ids = [nd["id"] for nd in nodes if not cls.is_node_credited(nd)]
+            sub_ids = [nd["id"] for nd in nodes if not cls.unlocks_dependents(nd)]
 
         if not sub_ids:
             return []
@@ -1837,9 +1875,9 @@ class DAGEngine:
         if passed:
             state["floor_idx"] = max(int(state.get("floor_idx", -1)), idx)
             state["probe_bounds"] = [max(low, idx + 1), high]
-            # Credit node_id and all ancestors on the chain up to idx
+            # Credit node_id and its ancestors on the chain, unless blind evidence already exists
             for c_nid in chain[: idx + 1]:
-                if not cls.is_node_credited(by_id[c_nid]):
+                if not cls.is_node_attempted(by_id[c_nid]) and not cls.is_node_provisional(by_id[c_nid]):
                     credited_nodes.append(c_nid)
         else:
             state["ceiling_idx"] = min(int(state.get("ceiling_idx", len(chain))), idx)
@@ -1863,6 +1901,7 @@ DEFAULT_W: Tuple[float, ...] = (
 FSRS_DECAY: float = -0.5
 FSRS_FACTOR: float = 19.0 / 81.0
 RETENTION_DEFAULT: float = 0.90
+SELF_RATED_SOURCES: Tuple[str, ...] = ("obsidian-sr", "anki")
 RETENTION_MIN: float = 0.70
 RETENTION_MAX: float = 0.97
 MULTIPLIER_MIN: float = 0.50
@@ -3406,14 +3445,12 @@ class MDCompiler:
     def is_node_graduated(
         cls,
         node: Dict[str, Any],
-        latest_receipt: Optional[Dict[str, Any]] = None,
         abs_perm_path: Optional[Path] = None,
     ) -> bool:
+        """A learned node graduates; a note that already graduated stays permanent through later lapses."""
         obs_prev = node.get("obsidian") or {}
-        last_score = int(as_finite_float((latest_receipt or {}).get("score"), 0.0) or 0)
         return bool(
-            node.get("state") == "review"
-            or last_score >= 3
+            DAGEngine.is_node_learned(node)
             or (
                 obs_prev.get("status") == "permanent"
                 and (abs_perm_path is None or abs_perm_path.exists())
@@ -3435,7 +3472,7 @@ class MDCompiler:
           - Fleeting stage: 05 - Fleeting/mnemosyne/<Sanitized Topic>/<Sanitized Node Title>.md (status: "fleeting")
             when unmastered (fsrs.state in ("new", "learning", "relearning") and not yet graduated).
           - Permanent stage: 04 - Permanent/ or 02 - Areas/<Domain>/ (status: "permanent")
-            once mastered (state == "review" or latest receipt score >= 3), migrating user prose
+            once learned (a blind score >= 3), migrating user prose
             and custom YAML properties from any prior fleeting draft and unlinking the obsolete draft.
         """
         slug = topic["slug"]
@@ -3465,7 +3502,7 @@ class MDCompiler:
         )
 
         obs_prev = node.get("obsidian") or {}
-        is_graduated = cls.is_node_graduated(node, latest_receipt, abs_perm_path)
+        is_graduated = cls.is_node_graduated(node, abs_perm_path)
 
         if is_graduated:
             note_status = "permanent"
@@ -3533,6 +3570,15 @@ class MDCompiler:
             require_in_vault=True,
         )
 
+        abs_demoted: Optional[Path] = None
+        moved_from_demoted = False
+        if not is_graduated and isinstance(obs_prev.get("demoted_from"), str):
+            abs_demoted = store.gate.validate_path(
+                store.gate.vault_root / obs_prev["demoted_from"],
+                mode="w",
+                require_in_vault=True,
+            )
+
         if abs_note_path.exists():
             existing_raw = abs_note_path.read_text(encoding="utf-8")
             # Raises ConcurrencyOrCorruptionError (Exit Code 3) if YAML or markers are corrupted
@@ -3556,6 +3602,17 @@ class MDCompiler:
             # Remove "fleeting" tag from migrated tags so permanent note has clean "review" tag
             if isinstance(existing_parsed.get("tags"), list):
                 existing_parsed["tags"] = [t for t in existing_parsed["tags"] if str(t).lstrip("#").strip() != "fleeting"]
+        elif abs_demoted is not None and abs_demoted.exists():
+            # doctor --repair found this note was never earned: move it back with the user's prose intact
+            moved_from_demoted = True
+            demoted_raw = abs_demoted.read_text(encoding="utf-8")
+            existing_spans, existing_parsed, rest_body = cls.parse_frontmatter_spans(demoted_raw)
+            prefix, existing_inner, suffix = cls.split_managed_body(rest_body)
+            recorded_hash = obs_prev.get("body_hash") or existing_parsed.get("mnemosyne_body_hash")
+            if recorded_hash and cls.compute_body_hash(existing_inner) != recorded_hash:
+                conflict_snapshot = store.snapshot_conflict(slug, nid, demoted_raw)
+            if isinstance(existing_parsed.get("tags"), list):
+                existing_parsed["tags"] = [t for t in existing_parsed["tags"] if str(t).lstrip("#").strip() != "review"]
         else:
             prefix = f"\n# {node.get('title') or nid}\n\n"
             suffix = (
@@ -3613,6 +3670,11 @@ class MDCompiler:
                         fl_candidate.unlink()
                     except OSError:
                         pass
+        elif abs_demoted is not None and moved_from_demoted and abs_demoted != abs_note_path:
+            try:
+                abs_demoted.unlink()
+            except OSError:
+                pass
 
         envelope = NoteEnvelope(
             note_path=rel_note_path,
@@ -3670,7 +3732,8 @@ class MDCompiler:
             id_to_mermaid[nid] = m_id
             state = nd.get("state", "new")
             fsrs = FSRSState.from_dict(nd.get("fsrs"))
-            is_due = bool(fsrs.due and fsrs.due <= today_str)
+            node_due = DAGEngine.due_date(nd)
+            is_due = bool(node_due and node_due <= today_str)
             obs_meta = nd.get("obsidian") or {}
             obs_status = obs_meta.get("status")
             obs_path = obs_meta.get("note_path")
@@ -3683,6 +3746,10 @@ class MDCompiler:
                 badge = "🔄"
                 status_label = "🔄 Fleeting" if obs_status == "fleeting" else ("🔄 Due" if is_due else "🔄 Learning")
                 learning_count += 1
+            elif DAGEngine.is_node_provisional(nd):
+                badge = "🔄"
+                status_label = "🔄 Provisional (probe pass, not graded yet)"
+                learning_count += 1
             else:
                 badge = "🔒"
                 status_label = "🔒 New/Locked"
@@ -3690,7 +3757,7 @@ class MDCompiler:
 
             safe_label = (nd.get("title") or nid).replace('"', "'")
             s_disp = f"{fsrs.s:.1f}d" if fsrs.s is not None else "—"
-            due_disp = fsrs.due or "—"
+            due_disp = node_due or "—"
             mermaid_lines.append(f'  {m_id}["{badge} {safe_label} (S={s_disp})"]')
 
             note_title = VaultGate.sanitize_title(nd.get("title") or nid)
@@ -3698,7 +3765,7 @@ class MDCompiler:
                 fl_rel = obs_path or f"05 - Fleeting/mnemosyne/{sanitized_topic}/{note_title}.md"
                 fl_link = fl_rel[:-3] if fl_rel.endswith(".md") else fl_rel
                 wikilink = f"[[{fl_link}|{nd.get('title') or nid}]]"
-            elif DAGEngine.is_node_credited(nd) or obs_status == "permanent":
+            elif DAGEngine.is_node_attempted(nd) or obs_status == "permanent":
                 wikilink = f"[[{note_title}|{nd.get('title') or nid}]]"
             else:
                 wikilink = nd.get("title") or nid
@@ -3829,7 +3896,8 @@ class MDCompiler:
             pos = positions.get(nid, (0, 0))
             state = nd.get("state", "new")
             fsrs = FSRSState.from_dict(nd.get("fsrs"))
-            is_due = bool(fsrs.due and fsrs.due <= today_str)
+            node_due = DAGEngine.due_date(nd)
+            is_due = bool(node_due and node_due <= today_str)
             obs_meta = nd.get("obsidian") or {}
             obs_status = obs_meta.get("status")
             s_disp = f"{fsrs.s:.1f}d" if fsrs.s is not None else "—"
@@ -3839,6 +3907,9 @@ class MDCompiler:
                 color = "4"
             elif obs_status == "fleeting" or state in ("learning", "relearning", "review") or (fsrs.reps > 0):
                 badge = "🔄 Due" if is_due else "🔄 Learning/Fleeting"
+                color = "2" if not is_due else "3"
+            elif DAGEngine.is_node_provisional(nd):
+                badge = "🔄 Provisional"
                 color = "2" if not is_due else "3"
             else:
                 badge = "🔒 New/Locked"
@@ -4018,6 +4089,9 @@ class MDCompiler:
                         color = "4"
                     elif state in ("learning", "relearning", "review") or (fsrs.reps > 0):
                         badge = "🔄 Learning"
+                        color = "2"
+                    elif DAGEngine.is_node_provisional(nd):
+                        badge = "🔄 Provisional"
                         color = "2"
                     else:
                         badge = "🔒 Locked"
@@ -4387,7 +4461,7 @@ class AnkiBridge:
 
                                 nd["fsrs"] = new_fsrs.to_dict()
                                 nd["last_sid"] = sid
-                                nd["state"] = "learning" if eff_g == 1 else "review"
+                                nd["state"] = DAGEngine.next_node_state(nd.get("state"), eff_g, blind=False)
                                 pulled.append({
                                     "topic": slug,
                                     "node": nid,
@@ -4664,13 +4738,15 @@ def cmd_validate_dag(store: StateStore, args: argparse.Namespace) -> Dict[str, A
                 for nd in validated["nodes"]:
                     old_nd = old_by_id.get(nd["id"])
                     if old_nd:
-                        if DAGEngine.is_node_credited(old_nd):
+                        if DAGEngine.is_node_attempted(old_nd):
                             nd["state"] = old_nd.get("state", nd["state"])
                             nd["fsrs"] = old_nd.get("fsrs", nd["fsrs"])
                             nd["last_sid"] = old_nd.get("last_sid")
                             nd["obsidian"] = old_nd.get("obsidian", nd["obsidian"])
                             if "implicit_credit" in old_nd:
                                 nd["implicit_credit"] = old_nd["implicit_credit"]
+                        if DAGEngine.is_node_provisional(old_nd):
+                            nd["provisional"] = old_nd["provisional"]
                 # Soft-archive removed nodes on --replace or --extend
                 if getattr(args, "replace", False) or getattr(args, "extend", False):
                     for old_id, old_nd in old_by_id.items():
@@ -4707,23 +4783,27 @@ def cmd_status(store: StateStore, args: argparse.Namespace) -> Dict[str, Any]:
         "due": 0,
         "unlocked": 0,
         "locked": 0,
+        "provisional": 0,
     }
 
     for slug in slugs:
         t = store.load_topic(slug)
         nodes = [nd for nd in t.get("nodes", []) if not nd.get("archived")]
         by_id = {nd["id"]: nd for nd in nodes}
-        t_counts = {"new": 0, "learning": 0, "review": 0, "due": 0, "unlocked": 0, "locked": 0}
+        t_counts = {"new": 0, "learning": 0, "review": 0, "due": 0, "unlocked": 0, "locked": 0, "provisional": 0}
         for nd in nodes:
             st = nd.get("state", "new")
             t_counts[st] = t_counts.get(st, 0) + 1
             totals[st] = totals.get(st, 0) + 1
             totals["nodes"] += 1
-            fsrs = FSRSState.from_dict(nd.get("fsrs"))
-            if fsrs.due and fsrs.due <= today_str:
+            node_due = DAGEngine.due_date(nd)
+            if node_due and node_due <= today_str:
                 t_counts["due"] += 1
                 totals["due"] += 1
-            if not DAGEngine.is_node_credited(nd):
+            if DAGEngine.is_node_provisional(nd):
+                t_counts["provisional"] += 1
+                totals["provisional"] += 1
+            elif not DAGEngine.is_node_attempted(nd):
                 if DAGEngine.are_prerequisites_met(nd, by_id):
                     t_counts["unlocked"] += 1
                     totals["unlocked"] += 1
@@ -4766,6 +4846,17 @@ def cmd_status(store: StateStore, args: argparse.Namespace) -> Dict[str, Any]:
     }
 
 
+def _due_prompt(nd: Dict[str, Any]) -> Tuple[str, Any]:
+    """What a due node asks: its first blind check, a transfer question, or its usual probe."""
+    if DAGEngine.is_node_provisional(nd):
+        return "verify", nd.get("probe")
+    fsrs = FSRSState.from_dict(nd.get("fsrs"))
+    seasoned = (fsrs.s is not None and fsrs.s >= 21.0) or (fsrs.reps >= 3 and fsrs.lapses == 0)
+    if seasoned and nd.get("transfer_probe"):
+        return "transfer", nd["transfer_probe"]
+    return "review", nd.get("probe")
+
+
 def cmd_next(store: StateStore, args: argparse.Namespace) -> Dict[str, Any]:
     topic_slug = getattr(args, "topic", None)
     frontier_of = getattr(args, "frontier_of", None)
@@ -4795,23 +4886,26 @@ def cmd_next(store: StateStore, args: argparse.Namespace) -> Dict[str, Any]:
         by_id = {nd["id"]: nd for nd in nodes}
         for nd in nodes:
             fsrs = FSRSState.from_dict(nd.get("fsrs"))
-            if DAGEngine.is_node_credited(nd) and fsrs.due and fsrs.due <= today_str:
-                use_transfer = bool(
-                    ((fsrs.s is not None and fsrs.s >= 21.0) or (fsrs.reps >= 3 and fsrs.lapses == 0))
-                    and nd.get("transfer_probe")
-                )
+            node_due = DAGEngine.due_date(nd)
+            if node_due and node_due <= today_str:
+                action, probe = _due_prompt(nd)
                 due_queue.append({
                     "topic": slug,
                     "node": nd["id"],
                     "title": nd.get("title"),
                     "kind": nd.get("kind", "concept"),
-                    "action": "transfer" if use_transfer else "review",
-                    "probe": nd.get("transfer_probe") if use_transfer else nd.get("probe"),
-                    "due": fsrs.due,
+                    "action": action,
+                    "probe": probe,
+                    "due": node_due,
                     "stability": fsrs.s,
                     "reps": fsrs.reps,
+                    "provisional": DAGEngine.is_node_provisional(nd),
                 })
-            elif not DAGEngine.is_node_credited(nd) and DAGEngine.are_prerequisites_met(nd, by_id):
+            elif (
+                not DAGEngine.is_node_attempted(nd)
+                and not DAGEngine.is_node_provisional(nd)
+                and DAGEngine.are_prerequisites_met(nd, by_id)
+            ):
                 encode_queue.append({
                     "topic": slug,
                     "node": nd["id"],
@@ -4884,60 +4978,19 @@ def cmd_probe(store: StateStore, args: argparse.Namespace) -> Dict[str, Any]:
             topic, node_id, passed=passed, target_id=target_id
         )
 
-        # Mint pretest receipts and initial FSRS schedules for newly credited strand nodes
+        # A probe pass is the tutor's judgement, not a blind grade: it opens the way forward and
+        # books a first blind check, but writes no receipt, no schedule and no graduation.
         today_dt = current_date()
-        ts_iso = current_iso_timestamp()
-        for idx, c_nid in enumerate(credited_ids):
-            nd = by_id[c_nid]
-            new_fsrs, trans, _ = FSRSEngine.apply_rating(
-                nd.get("fsrs"),
-                3,  # good / pretest pass
-                today_dt,
-                w=weights,
-                desired_retention=ret_req,
-                interval_multiplier=im,
-                node_kind=nd.get("kind", "concept"),
-            )
-            prod_text = f"Credited via binary-search frontier probe pass on {node_id}."
-            sha = StashEngine.compute_stash_sha256(
-                nd.get("claim", ""),
-                nd.get("probe", ""),
-                prod_text,
-                nd.get("rubric") or [],
-            )
-            sid = f"pr-{today_dt.isoformat().replace('-', '')}-{sha[:6]}-{idx}"
-            rec = ReceiptRecord(
-                id=f"rc-{today_dt.isoformat().replace('-', '')}-{sha[:8]}",
-                sid=sid,
-                stash_sha256=sha,
-                ts=today_dt.isoformat(),
-                captured_at=ts_iso,
-                settled_at=ts_iso,
-                source="frontier-probe",
-                topic=topic_slug,
-                node=c_nid,
-                kind="pretest",
-                node_kind=nd.get("kind", "concept"),
-                grade="recalled",
-                rating="good",
-                score=3,
-                produced=True,
-                confidence=3,
-                error_class=None,
-                criteria_met=tuple(True for _ in (nd.get("rubric") or [True])),
-                probe_gap=(),
-                misconceptions=(),
-                production=prod_text,
-                rationale=f"Prerequisite frontier probe passed at {node_id}.",
-                fsrs_transition=trans,
-                artifact_present=bool(nd.get("artifact") or nd.get("mermaid_block")),
-            )
-            nd["state"] = "review"
-            nd["last_sid"] = sid
-            nd["last_production"] = prod_text
-            nd["fsrs"] = new_fsrs.to_dict()
-            DAGEngine.propagate_prerequisite_credit(topic, c_nid, weight=PREREQ_PROPAGATION_WEIGHT)
-            store.append_jsonl(rec.to_dict(), "receipts", f"{topic_slug}.jsonl")
+        first_check, _, _ = FSRSEngine.apply_rating(
+            FSRSState(), 3, today_dt, w=weights, desired_retention=ret_req, interval_multiplier=im
+        )
+        for c_nid in credited_ids:
+            by_id[c_nid]["provisional"] = {
+                "via": node_id,
+                "on": today_dt.isoformat(),
+                "due": first_check.due,
+            }
+        status["credit"] = "provisional" if credited_ids else None
 
         store.save_topic(topic)
         return status
@@ -4968,10 +5021,10 @@ def cmd_unlock(store: StateStore, args: argparse.Namespace) -> Dict[str, Any]:
             if not DAGEngine.are_prerequisites_met(target, by_id) and not force:
                 missing = [
                     r for r in target.get("edges", {}).get("requires", [])
-                    if r in by_id and not DAGEngine.is_node_credited(by_id[r])
+                    if r in by_id and not DAGEngine.unlocks_dependents(by_id[r])
                 ]
                 raise ValidationError(
-                    f"Cannot unlock {node_id!r}: uncredited prerequisites {missing}. Pass --force or probe first.",
+                    f"Cannot unlock {node_id!r}: prerequisites not learned yet {missing}. Pass --force or probe first.",
                     details={"missing_prerequisites": missing},
                 )
             target["unlocked"] = True
@@ -4980,7 +5033,11 @@ def cmd_unlock(store: StateStore, args: argparse.Namespace) -> Dict[str, Any]:
             unlocked_list.append(node_id)
         else:
             for nd in nodes:
-                if not DAGEngine.is_node_credited(nd) and DAGEngine.are_prerequisites_met(nd, by_id):
+                if (
+                    not DAGEngine.is_node_attempted(nd)
+                    and not DAGEngine.is_node_provisional(nd)
+                    and DAGEngine.are_prerequisites_met(nd, by_id)
+                ):
                     nd["unlocked"] = True
                     unlocked_list.append(nd["id"])
 
@@ -5142,7 +5199,8 @@ def cmd_receipt(store: StateStore, args: argparse.Namespace) -> Dict[str, Any]:
     """
     FR-05: Atomic Blind Assessor Receipt Processing & Idempotency (handles both `receipt` and `batch`).
     Validates EVERY item in the batch before mutating any state:
-      - Verifies sid & stash_sha256 against stash.jsonl (or skips idempotently if already in receipts)
+      - Requires a sealed answer: sid & stash_sha256 must match stash.jsonl (or skips idempotently
+        if already in receipts). A score with no sealed answer behind it is rejected.
       - Rejects produced: false with score >= 3 (Exit Code 1)
       - Anchors FSRS-4.5 calculation to captured_at
       - Propagates prerequisite credit (weight=0.5) on recall
@@ -5209,12 +5267,19 @@ def cmd_receipt(store: StateStore, args: argparse.Namespace) -> Dict[str, Any]:
                 continue
 
             stash_entry = stash_by_sid.get(sid) if isinstance(sid, str) else None
-            topic_slug = raw_item.get("topic") or (stash_entry or {}).get("topic")
-            node_id = raw_item.get("node") or (stash_entry or {}).get("node")
-            if not topic_slug or not node_id:
+            if stash_entry is None:
                 raise ValidationError(
-                    f"Receipt item #{idx} (sid={sid!r}) missing topic/node and not found in stash.jsonl."
+                    f"Receipt item #{idx} (sid={sid!r}) has no sealed answer in stash.jsonl. "
+                    "Seal the learner's answer with `stash add`, have it graded blind, then settle that sid."
                 )
+            # Raises if the sealed record was altered after it was stashed
+            sealed = StashEngine.to_assessor_envelope(stash_entry)
+            topic_slug, node_id = sealed.topic, sealed.node
+            for key, sealed_val in (("topic", topic_slug), ("node", node_id)):
+                if raw_item.get(key) is not None and raw_item[key] != sealed_val:
+                    raise ValidationError(
+                        f"Receipt {key}={raw_item[key]!r} does not match sealed answer {sid!r} ({key}={sealed_val!r})."
+                    )
             VaultGate.validate_slug(topic_slug, "topic")
             VaultGate.validate_slug(node_id, "node")
 
@@ -5227,20 +5292,8 @@ def cmd_receipt(store: StateStore, args: argparse.Namespace) -> Dict[str, Any]:
 
             g, rating_str, grade_str = _resolve_score_rating_grade(raw_item)
 
-            # Determine `produced` and `production`
-            prod_text = raw_item.get("production")
-            if prod_text is None and stash_entry is not None:
-                prod_text = stash_entry.get("production")
-            if prod_text is None:
-                prod_text = ""
-
-            produced_val = raw_item.get("produced")
-            if produced_val is None and stash_entry is not None:
-                produced_val = stash_entry.get("produced")
-            if isinstance(produced_val, bool):
-                produced = produced_val
-            else:
-                produced = bool(str(prod_text).strip())
+            # The sealed answer decides `produced`; a grader may only lower it
+            produced = sealed.produced and raw_item.get("produced") is not False
 
             # CRITICAL GUARD: produced: false with score >= 3 (good/easy/recalled) -> Exit Code 1
             if not produced and g >= 3:
@@ -5251,35 +5304,16 @@ def cmd_receipt(store: StateStore, args: argparse.Namespace) -> Dict[str, Any]:
 
             # Verify cryptographic Claim-Check stash_sha256
             provided_sha = raw_item.get("stash_sha256")
-            if stash_entry is not None:
-                expected_sha = stash_entry.get("stash_sha256")
-                if provided_sha is not None and provided_sha != expected_sha:
-                    raise ValidationError(
-                        f"Cryptographic Claim-Check mismatch on sid={sid!r}: receipt stash_sha256={provided_sha!r} != stashed {expected_sha!r}.",
-                        details={"sid": sid, "expected_sha256": expected_sha, "actual_sha256": provided_sha},
-                    )
-                # Also verify production wasn't tampered in receipt if both provided
-                if raw_item.get("production") is not None and raw_item.get("production") != stash_entry.get("production"):
-                    raise ValidationError(
-                        f"Tampered production in receipt for sid={sid!r}: does not match stashed production."
-                    )
-            else:
-                # If not in stash, check if forged stash_sha256 was supplied or if direct receipt requires valid hash
-                computed_sha = StashEngine.compute_stash_sha256(
-                    node_obj.get("claim", ""),
-                    node_obj.get("probe", ""),
-                    str(prod_text),
-                    node_obj.get("rubric") or [],
+            expected_sha = sealed.stash_sha256
+            if provided_sha != expected_sha:
+                raise ValidationError(
+                    f"Cryptographic Claim-Check mismatch on sid={sid!r}: receipt stash_sha256={provided_sha!r} != stashed {expected_sha!r}.",
+                    details={"sid": sid, "expected_sha256": expected_sha, "actual_sha256": provided_sha},
                 )
-                if provided_sha is not None and provided_sha != computed_sha:
-                    raise ValidationError(
-                        f"Forged or mismatched stash_sha256 for {topic_slug}/{node_id}: {provided_sha!r} != {computed_sha!r}.",
-                        details={"sid": sid, "expected_sha256": computed_sha, "actual_sha256": provided_sha},
-                    )
-                if sid is not None and not str(sid).startswith(("sr-", "pr-", "direct-")) and provided_sha is None:
-                    raise ValidationError(
-                        f"Unknown stash sid {sid!r} not found in stash.jsonl and not previously settled."
-                    )
+            if raw_item.get("production") is not None and raw_item.get("production") != sealed.production:
+                raise ValidationError(
+                    f"Tampered production in receipt for sid={sid!r}: does not match stashed production."
+                )
 
             err_cls = raw_item.get("error_class")
             if err_cls is not None and err_cls not in ("slip", "conceptual"):
@@ -5315,48 +5349,23 @@ def cmd_receipt(store: StateStore, args: argparse.Namespace) -> Dict[str, Any]:
                 })
                 continue
 
-            topic_slug = str(raw_item.get("topic") or (stash_entry or {}).get("topic"))
-            node_id = str(raw_item.get("node") or (stash_entry or {}).get("node"))
+            sealed = StashEngine.to_assessor_envelope(stash_entry)
+            topic_slug, node_id = sealed.topic, sealed.node
             t_data = topics_cache[topic_slug]
             node_obj = next(n for n in t_data["nodes"] if n["id"] == node_id)
 
-            captured_at = str(
-                raw_item.get("captured_at")
-                or (stash_entry or {}).get("captured_at")
-                or settled_ts
-            )
+            captured_at = str(stash_entry.get("captured_at") or settled_ts)
             review_date = parse_iso_date(captured_at) or current_date()
 
-            prod_text = str(
-                raw_item.get("production")
-                if raw_item.get("production") is not None
-                else ((stash_entry or {}).get("production") or "")
-            )
-            produced_val = raw_item.get("produced")
-            if produced_val is None and stash_entry is not None:
-                produced_val = stash_entry.get("produced")
-            produced = bool(produced_val) if isinstance(produced_val, bool) else bool(prod_text.strip())
-
-            sha256_hex = (
-                (stash_entry or {}).get("stash_sha256")
-                or raw_item.get("stash_sha256")
-                or StashEngine.compute_stash_sha256(
-                    node_obj.get("claim", ""),
-                    node_obj.get("probe", ""),
-                    prod_text,
-                    node_obj.get("rubric") or [],
-                )
-            )
-            sid = str(
-                raw_item.get("sid")
-                or (stash_entry or {}).get("sid")
-                or f"st-{captured_at.replace('-', '').replace(':', '')}-{sha256_hex[:6]}"
-            )
+            prod_text = sealed.production
+            produced = sealed.produced and raw_item.get("produced") is not False
+            sha256_hex = sealed.stash_sha256
+            sid = sealed.sid
             ev_kind = str(
                 raw_item.get("kind")
                 or raw_item.get("event_kind")
-                or (stash_entry or {}).get("event_kind")
-                or ("review" if DAGEngine.is_node_credited(node_obj) else "encode")
+                or stash_entry.get("event_kind")
+                or ("review" if DAGEngine.is_node_attempted(node_obj) else "encode")
             )
             n_kind = str(node_obj.get("kind") or "concept")
             err_cls = raw_item.get("error_class")
@@ -5376,11 +5385,8 @@ def cmd_receipt(store: StateStore, args: argparse.Namespace) -> Dict[str, Any]:
             eff_rating = G_TO_RATING[eff_g]
             eff_grade = G_TO_GRADE[eff_g]
 
-            was_new = not DAGEngine.is_node_credited(node_obj)
-            if eff_g == 1 or (was_new and eff_g == 2):
-                node_obj["state"] = "learning"
-            else:
-                node_obj["state"] = "review"
+            node_obj["state"] = DAGEngine.next_node_state(node_obj.get("state"), eff_g, blind=True)
+            node_obj.pop("provisional", None)
 
             node_obj["fsrs"] = new_fsrs.to_dict()
             node_obj["last_sid"] = sid
@@ -5416,9 +5422,10 @@ def cmd_receipt(store: StateStore, args: argparse.Namespace) -> Dict[str, Any]:
                     })
                 store.write_json(all_misc, "misconceptions.json")
 
-            conf_val = raw_item.get("confidence")
-            if conf_val is None and stash_entry is not None:
-                conf_val = stash_entry.get("confidence")
+            # Confidence is what the learner committed to before feedback, so the sealed value wins
+            conf_val = sealed.confidence
+            if conf_val is None:
+                conf_val = raw_item.get("confidence")
 
             rec_id = f"rc-{settled_ts.replace('-', '').replace(':', '')}-{len(settled_by_sid) + 1:04d}"
             rec_record = ReceiptRecord(
@@ -5428,7 +5435,7 @@ def cmd_receipt(store: StateStore, args: argparse.Namespace) -> Dict[str, Any]:
                 ts=review_date.isoformat(),
                 captured_at=captured_at,
                 settled_at=settled_ts,
-                source=str(raw_item.get("source") or "blind-assessor"),
+                source="blind-assessor",
                 topic=topic_slug,
                 node=node_id,
                 kind=ev_kind,
@@ -5587,7 +5594,7 @@ def cmd_sync_sr(store: StateStore, args: argparse.Namespace) -> Dict[str, Any]:
 
                     nd["fsrs"] = new_fsrs.to_dict()
                     nd["last_sid"] = new_sid
-                    nd["state"] = "learning" if eff_g == 1 else "review"
+                    nd["state"] = DAGEngine.next_node_state(nd.get("state"), eff_g, blind=False)
 
                     rec = ReceiptRecord(
                         id=f"rc-sr-{d_rev.isoformat().replace('-', '')}-{sha_hex[:6]}",
@@ -5695,7 +5702,7 @@ def cmd_synthesize(store: StateStore, args: argparse.Namespace) -> Dict[str, Any
                 nid = nd["id"]
                 if (
                     not include_all_nodes
-                    and not DAGEngine.is_node_credited(nd)
+                    and not DAGEngine.is_node_attempted(nd)
                     and nid not in latest_rec_by_node
                     and nid not in stash_by_node
                 ):
@@ -7099,16 +7106,6 @@ def _generate_study_dock_html() -> str:
           </div>
         </div>
 
-        <div class="callout-truth" id="truthCard">
-          <div class="callout-label">Unconditional Truth (Invariant Axiom)</div>
-          <div class="callout-body" id="unconditionalTruth">—</div>
-        </div>
-
-        <div class="callout-motivated" id="motivatedCard" style="display:none;">
-          <div class="callout-label">Motivated Discovery (Causal Context & Mechanics)</div>
-          <div class="callout-body" id="motivatedDiscovery">—</div>
-        </div>
-
         <div class="dock-card">
           <div class="dock-header">
             <div class="dock-title">Diagnostic Retrieval Check</div>
@@ -7116,6 +7113,7 @@ def _generate_study_dock_html() -> str:
           </div>
           <div class="probe-stem" id="probeStem">Select a step or click Next to load a node.</div>
 
+          <div id="answerForm" style="display:flex; flex-direction:column; gap:inherit;">
           <div>
             <div class="input-label">Your Verbatim Production</div>
             <textarea id="productionText" rows="3" placeholder="Enter your verbatim answer here... (↵ submits with Ctrl/Cmd or click Commit)"></textarea>
@@ -7130,22 +7128,36 @@ def _generate_study_dock_html() -> str:
           </div>
 
           <div>
-            <div class="input-label">Pre-Feedback Confidence</div>
-            <div class="confidence-rail">
+            <div class="input-label">How sure are you? (choose before committing)</div>
+            <div class="confidence-rail" id="confidenceRail">
               <button type="button" class="conf-btn" data-val="1" onclick="selectConfidence(1)">1: Guessing (25%)</button>
               <button type="button" class="conf-btn" data-val="2" onclick="selectConfidence(2)">2: Half Unsure (50%)</button>
-              <button type="button" class="conf-btn selected" data-val="3" onclick="selectConfidence(3)">3: Fairly Sure (70%)</button>
+              <button type="button" class="conf-btn" data-val="3" onclick="selectConfidence(3)">3: Fairly Sure (70%)</button>
               <button type="button" class="conf-btn" data-val="4" onclick="selectConfidence(4)">4: Certain (90%)</button>
             </div>
+          </div>
           </div>
 
           <div class="dock-actions">
             <span class="stash-status" id="stashStatus">Ready</span>
             <div style="display:flex; gap:8px;">
               <button type="button" onclick="fetchNextNode()">⏭ Next</button>
-              <button type="button" class="primary" onclick="submitStash()">↵ Commit Production</button>
+              <button type="button" class="primary" id="commitBtn" onclick="submitStash()">↵ Commit Production</button>
             </div>
           </div>
+        </div>
+
+        <div class="callout-truth" id="answerClosed" style="display:none;">
+          <div class="callout-label">Answer closed</div>
+          <div class="callout-body" id="answerClosedText"></div>
+        </div>
+        <div class="callout-truth" id="truthCard" style="display:none;">
+          <div class="callout-label">Unconditional Truth (Invariant Axiom)</div>
+          <div class="callout-body" id="unconditionalTruth"></div>
+        </div>
+        <div class="callout-motivated" id="motivatedCard" style="display:none;">
+          <div class="callout-label">Motivated Discovery (Causal Context & Mechanics)</div>
+          <div class="callout-body" id="motivatedDiscovery"></div>
         </div>
       </div>
 
@@ -7206,9 +7218,18 @@ let currentTopicSlug = null;
 let currentTopicData = null;
 let currentNode = null;
 let currentMode = 'all'; // 'all', 'learn', 'practice'
-let selectedConfidence = 3;
+let selectedConfidence = null; // no default: a preselected value would skew calibration
 let recognition = null;
 let isRecording = false;
+
+const NODE_STATUS = {
+  due:         { icon: '🔄', label: '🔄 Review Due',               badge: 'due',      pill: 'due',    color: '#e5a93c' },
+  learned:     { icon: '✅', label: '✅ Learned',                  badge: 'perm',     pill: 'perm',   color: '#2ea043' },
+  learning:    { icon: '🌱', label: '🌱 Learning',                 badge: 'due',      pill: '',       color: '#a371f7' },
+  provisional: { icon: '🔎', label: '🔎 Passed a probe, ungraded', badge: 'unlocked', pill: '',       color: '#a371f7' },
+  ready:       { icon: '🎯', label: '🎯 Active Frontier',          badge: 'unlocked', pill: '',       color: '#38bdf8' },
+  locked:      { icon: '🔒', label: '🔒 Prerequisite Locked',      badge: 'locked',   pill: 'locked', color: '#64748b' }
+};
 
 function escapeHtml(str) {
   if (!str) return '';
@@ -7337,14 +7358,10 @@ function renderStepRail(nodes) {
 
   nodes.forEach((nd, idx) => {
     const pill = document.createElement('div');
-    const isDue = nd.is_due;
-    const isMastered = nd.is_mastered;
-    const isUnlocked = nd.is_unlocked;
-    const isLocked = !isMastered && !isUnlocked && !isDue;
-
-    pill.className = `step-pill ${isDue ? 'due' : ''} ${isMastered ? 'perm' : ''} ${isLocked ? 'locked' : ''}`;
+    const st = NODE_STATUS[nd.status];
+    pill.className = `step-pill ${st.pill}`;
     pill.id = `step-pill-${nd.id}`;
-    const icon = isMastered ? '✅' : (isDue ? '🔄' : (isUnlocked ? '🎯' : '🔒'));
+    const icon = nd.is_pending ? '⏳' : st.icon;
     pill.innerHTML = `<span>${idx + 1}.</span> <span>${escapeHtml(nd.title || nd.id)}</span> <span>${icon}</span>`;
     pill.onclick = () => selectNodeById(nd.id);
     rail.appendChild(pill);
@@ -7354,17 +7371,17 @@ function renderStepRail(nodes) {
 function updateTopicProgress(topic) {
   const nodes = topic.nodes || [];
   const total = nodes.length;
-  const mastered = nodes.filter(n => n.is_mastered).length;
-  const due = nodes.filter(n => n.is_due).length;
-  const unlocked = nodes.filter(n => n.is_unlocked).length;
-  const locked = total - mastered - due - unlocked;
+  const count = status => nodes.filter(n => n.status === status).length;
 
   document.getElementById('topicProgressStats').innerHTML = `
     <div><strong>Total Nodes:</strong> ${total}</div>
-    <div>✅ <strong>Permanent Mastered:</strong> ${mastered}</div>
-    <div>🔄 <strong>Spaced Reviews Due:</strong> ${due}</div>
-    <div>🎯 <strong>Ready to Encode:</strong> ${unlocked}</div>
-    <div>🔒 <strong>Prerequisite Locked:</strong> ${Math.max(0, locked)}</div>
+    <div>✅ <strong>Learned:</strong> ${count('learned')}</div>
+    <div>🔄 <strong>Reviews Due:</strong> ${count('due')}</div>
+    <div>🌱 <strong>Learning:</strong> ${count('learning')}</div>
+    <div>🔎 <strong>Passed a probe, ungraded:</strong> ${count('provisional')}</div>
+    <div>🎯 <strong>Ready to Encode:</strong> ${count('ready')}</div>
+    <div>🔒 <strong>Prerequisite Locked:</strong> ${count('locked')}</div>
+    <div>⏳ <strong>Waiting to be graded:</strong> ${nodes.filter(n => n.is_pending).length}</div>
   `;
 }
 
@@ -7386,36 +7403,50 @@ async function fetchNextNode() {
   try {
     const res = await fetch(`/api/next?slug=${encodeURIComponent(currentTopicSlug)}&mode=${currentMode}`);
     const data = await res.json();
-    const nd = data.node || data.next;
-    if (nd) {
-      displayNode(nd);
+    if (data.node) {
+      displayNode(data.node);
     } else {
-      showEmptyState();
+      showEmptyState(data.pending_count || 0);
     }
   } catch (err) {
     console.error('Fetch next error:', err);
   }
 }
 
-function showEmptyState() {
-  currentNode = null;
-  document.getElementById('bcNodeId').textContent = 'Queue Complete';
-  document.getElementById('nodeTitle').textContent = currentMode === 'practice'
-    ? 'No reviews due for this topic!'
-    : (currentMode === 'learn' ? 'All frontier nodes encoded!' : 'All nodes mastered!');
-
-  document.getElementById('nodeStatusBadge').className = 'status-badge perm';
-  document.getElementById('nodeStatusBadge').textContent = '✅ Up to Date';
-  document.getElementById('nodeTelemetryPill').textContent = 'All scheduled reviews completed';
-  document.getElementById('obsidianLink').style.display = 'none';
-
-  document.getElementById('unconditionalTruth').textContent = currentMode === 'practice'
-    ? 'Your retention schedule is in equilibrium. Switch to Teaching mode to encode new frontier concepts, or pick any node from the step rail.'
-    : 'All nodes in this curriculum topic are either mastered or locked behind active prerequisites.';
-  document.getElementById('motivatedCard').style.display = 'none';
-  document.getElementById('probeStem').textContent = 'Click on any step in the step rail above to review notes, or switch modes in the top bar.';
+function resetAnswerForm() {
   document.getElementById('productionText').value = '';
   document.getElementById('thinkingText').value = '';
+  selectConfidence(null);
+}
+
+function setText(id, text) {
+  document.getElementById(id).textContent = text;
+}
+
+function show(id, visible) {
+  document.getElementById(id).style.display = visible ? 'flex' : 'none';
+}
+
+function showEmptyState(pendingCount) {
+  currentNode = null;
+  setText('bcNodeId', 'Queue Complete');
+  setText('nodeTitle', currentMode === 'practice' ? 'No reviews due for this topic' : 'Nothing to answer right now');
+
+  document.getElementById('nodeStatusBadge').className = pendingCount ? 'status-badge due' : 'status-badge perm';
+  setText('nodeStatusBadge', pendingCount ? `⏳ ${pendingCount} waiting to be graded` : '✅ Up to Date');
+  setText('nodeTelemetryPill', 'S: — · Due: —');
+  document.getElementById('obsidianLink').style.display = 'none';
+
+  setText('probeStem', pendingCount
+    ? 'Your answers are sealed. Run /mnemosyne:review to have them graded, then come back.'
+    : 'Click any step in the rail above to look at it, or switch modes in the top bar.');
+  show('answerForm', false);
+  show('commitBtn', false);
+  show('answerClosed', false);
+  show('truthCard', false);
+  show('motivatedCard', false);
+  setText('stashStatus', '');
+  resetAnswerForm();
 }
 
 function displayNode(nd) {
@@ -7424,19 +7455,9 @@ function displayNode(nd) {
   document.getElementById('nodeTitle').textContent = nd.title || nd.id;
 
   const stateTag = document.getElementById('nodeStatusBadge');
-  if (nd.is_mastered) {
-    stateTag.className = 'status-badge perm';
-    stateTag.textContent = '✅ Permanent Mastered';
-  } else if (nd.is_due) {
-    stateTag.className = 'status-badge due';
-    stateTag.textContent = '🔄 Review Due';
-  } else if (nd.is_unlocked) {
-    stateTag.className = 'status-badge unlocked';
-    stateTag.textContent = '🎯 Active Frontier';
-  } else {
-    stateTag.className = 'status-badge locked';
-    stateTag.textContent = '🔒 Prerequisite Locked';
-  }
+  const st = NODE_STATUS[nd.status];
+  stateTag.className = `status-badge ${st.badge}`;
+  stateTag.textContent = nd.is_pending ? '⏳ Waiting to be graded' : st.label;
 
   const sStr = nd.stability !== undefined && nd.stability !== null ? `${Number(nd.stability).toFixed(1)}d` : '—';
   const dueStr = nd.due || '—';
@@ -7445,28 +7466,30 @@ function displayNode(nd) {
 
   // Obsidian link
   const obsLink = document.getElementById('obsidianLink');
-  if (nd.title) {
+  if (nd.note_url) {
     obsLink.style.display = 'inline-flex';
-    obsLink.href = `obsidian://open?vault=Vault&file=04%20-%20Permanent%2F${encodeURIComponent(nd.title)}`;
+    obsLink.href = nd.note_url;
   } else {
     obsLink.style.display = 'none';
   }
 
-  document.getElementById('unconditionalTruth').textContent = nd.unconditional_truth || nd.claim || '—';
+  setText('probeStem', nd.probe || 'Explain this concept in your own words.');
 
-  const md = nd.motivated_discovery;
-  const mdCard = document.getElementById('motivatedCard');
-  if (md) {
-    document.getElementById('motivatedDiscovery').textContent = md;
-    mdCard.style.display = 'flex';
-  } else {
-    mdCard.style.display = 'none';
-  }
-
-  document.getElementById('probeStem').textContent = nd.probe || nd.claim || 'Explain this concept in your own words.';
-  document.getElementById('productionText').value = '';
-  document.getElementById('thinkingText').value = '';
-  document.getElementById('stashStatus').textContent = 'Ready';
+  // The server sends the answer only once it is graded and not due again
+  const answer = nd.answer || {};
+  const canAnswer = !nd.answer_open && !nd.is_pending;
+  show('answerForm', canAnswer);
+  show('commitBtn', canAnswer);
+  show('answerClosed', !nd.answer_open);
+  setText('answerClosedText', nd.is_pending
+    ? 'Your answer is sealed. This opens once it is graded.'
+    : 'Answer the question first. This opens once your answer is graded.');
+  show('truthCard', nd.answer_open);
+  setText('unconditionalTruth', answer.unconditional_truth || '');
+  show('motivatedCard', Boolean(answer.motivated_discovery));
+  setText('motivatedDiscovery', answer.motivated_discovery || '');
+  setText('stashStatus', nd.answer_open ? `Next review: ${nd.due || '—'}` : (nd.is_pending ? 'Sealed' : 'Ready'));
+  resetAnswerForm();
 
   // Highlight step pill
   document.querySelectorAll('.step-pill').forEach(el => el.classList.remove('active'));
@@ -7526,6 +7549,7 @@ function toggleDictation() {
 }
 
 async function submitStash() {
+  if (currentNode && (currentNode.answer_open || currentNode.is_pending)) return;
   if (!currentNode || !currentTopicSlug) {
     alert('No active node to commit.');
     return;
@@ -7537,17 +7561,18 @@ async function submitStash() {
     return;
   }
 
+  if (selectedConfidence === null) {
+    document.getElementById('stashStatus').textContent = 'Choose how sure you are first (1 to 4).';
+    document.getElementById('confidenceRail').scrollIntoView({ behavior: 'smooth', block: 'center' });
+    return;
+  }
+
   const payload = {
     topic: currentTopicSlug,
     node: currentNode.id,
     production: prod,
     thinking: thinking || null,
-    confidence: selectedConfidence,
-    probe: currentNode.probe || '',
-    claim: currentNode.claim || '',
-    rubric: currentNode.rubric || ['Accurate causal explanation of the mechanism'],
-    kind: currentNode.is_due ? 'review' : 'encode',
-    produced: true
+    confidence: selectedConfidence
   };
 
   const statusEl = document.getElementById('stashStatus');
@@ -7625,10 +7650,7 @@ function renderMinimap(nodes) {
   nodes.forEach((nd, i) => {
     const y = 25 + i * 36;
     const isCur = currentNode && currentNode.id === nd.id;
-    let color = '#64748b';
-    if (nd.is_mastered) color = '#2ea043';
-    else if (nd.is_due) color = '#e5a93c';
-    else if (nd.is_unlocked) color = '#38bdf8';
+    const color = NODE_STATUS[nd.status].color;
 
     if (isCur) {
       svg += `<circle cx="20" cy="${y}" r="9" fill="none" stroke="#e5a93c" stroke-width="2" />`;
@@ -7713,36 +7735,120 @@ class MnemosyneStudyDockHandler(http.server.BaseHTTPRequestHandler):
         # Suppress noisy standard HTTP access logging to keep terminal clean
         pass
 
+    def _send(self, raw: bytes, content_type: str, status: int) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.end_headers()
+        self.wfile.write(raw)
+
     def _send_json(self, data: Any, status: int = 200) -> None:
         raw = json.dumps(data, indent=2, ensure_ascii=False).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(raw)))
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
-        self.end_headers()
-        self.wfile.write(raw)
+        self._send(raw, "application/json; charset=utf-8", status)
 
     def _send_html(self, html_str: str, status: int = 200) -> None:
-        raw = html_str.encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Content-Length", str(len(raw)))
-        self.end_headers()
-        self.wfile.write(raw)
+        self._send(html_str.encode("utf-8"), "text/html; charset=utf-8", status)
 
-    def do_OPTIONS(self) -> None:
-        self.send_response(204)
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
-        self.end_headers()
+    def _is_own_page(self, *, api: bool) -> bool:
+        """
+        The dock answers only its own page. The Host check stops a foreign domain that was pointed
+        at this machine; the Origin and Sec-Fetch-Site checks stop other sites open in the browser.
+        """
+        port = self.server.server_address[1]
+        hosts = {f"{name}:{port}" for name in ("127.0.0.1", "localhost", "[::1]")}
+        if (self.headers.get("Host") or "").strip().lower() not in hosts:
+            return False
+        if not api:
+            return True
+        origin = self.headers.get("Origin")
+        if origin is not None and origin.strip().lower() not in {f"http://{h}" for h in hosts}:
+            return False
+        return (self.headers.get("Sec-Fetch-Site") or "same-origin").strip().lower() in ("same-origin", "none")
+
+    def _pending_nodes(self) -> Set[Tuple[Any, Any]]:
+        return {(row.get("topic"), row.get("node")) for row in self.store.read_jsonl("stash.jsonl")}
+
+    def _dock_node(
+        self,
+        topic: Dict[str, Any],
+        nd: Dict[str, Any],
+        by_id: Dict[str, Dict[str, Any]],
+        pending: Set[Tuple[Any, Any]],
+    ) -> Dict[str, Any]:
+        """
+        The browser's view of a node. The answer (truth, discovery, claim, rubric, note link) is
+        included only while the node is graded, not due again and has no sealed answer waiting.
+        """
+        slug = topic["slug"]
+        fsrs = FSRSState.from_dict(nd.get("fsrs"))
+        due = DAGEngine.due_date(nd)
+        is_due = bool(due and due <= current_date().isoformat())
+        provisional = DAGEngine.is_node_provisional(nd)
+        attempted = DAGEngine.is_node_attempted(nd)
+        action, probe = "inspect", nd.get("probe")
+        if is_due:
+            status = "due"
+            action, probe = _due_prompt(nd)
+        elif DAGEngine.is_node_learned(nd):
+            status = "learned"
+        elif attempted:
+            status = "learning"
+        elif provisional:
+            status = "provisional"
+        elif DAGEngine.are_prerequisites_met(nd, by_id):
+            status, action = "ready", "encode"
+        else:
+            status = "locked"
+        is_pending = (slug, nd["id"]) in pending
+        view: Dict[str, Any] = {
+            "id": nd["id"],
+            "title": nd.get("title"),
+            "kind": nd.get("kind", "concept"),
+            "order": nd.get("order"),
+            "probe": probe,
+            "action": action,
+            "status": status,
+            "is_due": is_due,
+            "is_pending": is_pending,
+            "stability": fsrs.s,
+            "due": due,
+            "reps": fsrs.reps,
+            "topic_slug": slug,
+            "topic_title": topic.get("title") or slug,
+            "answer_open": bool(fsrs.reps > 0 and not is_due and not is_pending),
+        }
+        if view["answer_open"]:
+            view["answer"] = {
+                "unconditional_truth": nd.get("unconditional_truth") or nd.get("claim"),
+                "motivated_discovery": nd.get("motivated_discovery"),
+                "rubric": nd.get("rubric") or [],
+            }
+            note_path = (nd.get("obsidian") or {}).get("note_path")
+            if note_path:
+                view["note_url"] = "obsidian://open?" + urllib.parse.urlencode(
+                    {"vault": self.store.gate.vault_root.name, "file": note_path},
+                    quote_via=urllib.parse.quote,
+                )
+        return view
+
+    def _dock_nodes(self, topic: Dict[str, Any], pending: Set[Tuple[Any, Any]]) -> List[Dict[str, Any]]:
+        nodes = [n for n in topic.get("nodes", []) if not n.get("archived")]
+        by_id = {n["id"]: n for n in nodes}
+        return [self._dock_node(topic, n, by_id, pending) for n in nodes]
 
     def do_GET(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         query = urllib.parse.parse_qs(parsed.query)
+
+        if not self._is_own_page(api=path.startswith("/api/")):
+            self._send_json({"error": "Refused: the Study Dock only answers its own page."}, 403)
+            return
 
         if path in ("/", "/index.html"):
             html_page = _generate_study_dock_html()
@@ -7755,7 +7861,7 @@ class MnemosyneStudyDockHandler(http.server.BaseHTTPRequestHandler):
 
         with self.store.lock():
             self.store.ensure_initialized()
-            today_str = current_date().isoformat()
+            pending = self._pending_nodes()
 
             if path == "/api/status":
                 status = cmd_status(self.store, argparse.Namespace())
@@ -7767,29 +7873,15 @@ class MnemosyneStudyDockHandler(http.server.BaseHTTPRequestHandler):
                 for s in self.store.list_topic_slugs():
                     try:
                         t = self.store.load_topic(s)
-                        nodes = [n for n in t.get("nodes", []) if not n.get("archived")]
-                        node_map = {n["id"]: n for n in nodes}
-                        due_count = 0
-                        mastered_count = 0
-                        unlocked_new_count = 0
-                        for n in nodes:
-                            fsrs = FSRSState.from_dict(n.get("fsrs"))
-                            credited = DAGEngine.is_node_credited(n)
-                            if credited and fsrs.due and fsrs.due <= today_str:
-                                due_count += 1
-                            if credited and n.get("state") == "review" and fsrs.reps > 0:
-                                mastered_count += 1
-                            elif not credited and DAGEngine.are_prerequisites_met(n, node_map):
-                                unlocked_new_count += 1
-
+                        statuses = [n["status"] for n in self._dock_nodes(t, pending)]
                         topics_list.append({
                             "slug": s,
                             "title": t.get("title") or s,
                             "domain": t.get("domain", "General"),
-                            "nodes_count": len(nodes),
-                            "due_count": due_count,
-                            "mastered_count": mastered_count,
-                            "unlocked_new_count": unlocked_new_count,
+                            "nodes_count": len(statuses),
+                            "due_count": statuses.count("due"),
+                            "mastered_count": statuses.count("learned"),
+                            "unlocked_new_count": statuses.count("ready"),
                         })
                     except Exception:
                         continue
@@ -7804,27 +7896,9 @@ class MnemosyneStudyDockHandler(http.server.BaseHTTPRequestHandler):
                 slug = slugs[0]
                 try:
                     t = self.store.load_topic(slug)
-                    nodes = [n for n in t.get("nodes", []) if not n.get("archived")]
-                    node_map = {n["id"]: n for n in nodes}
-                    enriched_nodes = []
-                    for n in nodes:
-                        nd = dict(n)
-                        fsrs = FSRSState.from_dict(nd.get("fsrs"))
-                        credited = DAGEngine.is_node_credited(nd)
-                        is_due = bool(credited and fsrs.due and fsrs.due <= today_str)
-                        is_unlocked = bool(not credited and DAGEngine.are_prerequisites_met(nd, node_map))
-                        is_mastered = bool(credited and nd.get("state") == "review" and fsrs.reps > 0)
-                        nd["is_due"] = is_due
-                        nd["is_unlocked"] = is_unlocked
-                        nd["is_mastered"] = is_mastered
-                        nd["stability"] = fsrs.s
-                        nd["due"] = fsrs.due
-                        nd["reps"] = fsrs.reps
-                        enriched_nodes.append(nd)
-
-                    t_copy = dict(t)
-                    t_copy["nodes"] = enriched_nodes
-                    self._send_json({"ok": True, "topic": t_copy})
+                    view = {k: t.get(k) for k in ("slug", "title", "domain", "goal")}
+                    view["nodes"] = self._dock_nodes(t, pending)
+                    self._send_json({"ok": True, "topic": view})
                 except Exception as exc:
                     self._send_json({"error": str(exc)}, 404)
                 return
@@ -7839,25 +7913,7 @@ class MnemosyneStudyDockHandler(http.server.BaseHTTPRequestHandler):
                 n_id = node_ids[0]
                 try:
                     t = self.store.load_topic(t_slug)
-                    nodes = [n for n in t.get("nodes", []) if not n.get("archived")]
-                    node_map = {n["id"]: n for n in nodes}
-                    found = None
-                    for n in nodes:
-                        if n.get("id") == n_id:
-                            nd = dict(n)
-                            fsrs = FSRSState.from_dict(nd.get("fsrs"))
-                            credited = DAGEngine.is_node_credited(nd)
-                            nd["is_due"] = bool(credited and fsrs.due and fsrs.due <= today_str)
-                            nd["is_unlocked"] = bool(not credited and DAGEngine.are_prerequisites_met(nd, node_map))
-                            nd["is_mastered"] = bool(credited and nd.get("state") == "review" and fsrs.reps > 0)
-                            nd["stability"] = fsrs.s
-                            nd["due"] = fsrs.due
-                            nd["reps"] = fsrs.reps
-                            nd["topic_slug"] = t_slug
-                            nd["topic_title"] = t.get("title") or t_slug
-                            nd["action"] = "review" if nd["is_due"] else ("encode" if nd["is_unlocked"] else "inspect")
-                            found = nd
-                            break
+                    found = next((n for n in self._dock_nodes(t, pending) if n["id"] == n_id), None)
                     if found:
                         self._send_json({"ok": True, "node": found})
                     else:
@@ -7873,57 +7929,34 @@ class MnemosyneStudyDockHandler(http.server.BaseHTTPRequestHandler):
                 due_only = (mode == "practice")
                 try:
                     res = cmd_next(self.store, argparse.Namespace(topic=slug, frontier_of=None, due=due_only, interleave=False))
-                    next_item = res.get("next")
-
-                    if mode == "learn" and res.get("unlocked_new"):
-                        next_item = res["unlocked_new"][0]
-
-                    enriched_node = None
-                    if next_item:
-                        t_slug = next_item.get("topic") or slug
-                        n_id = next_item.get("node") or next_item.get("id")
-                        if t_slug and n_id and self.store.state_path("topics", f"{t_slug}.json").exists():
-                            t_obj = self.store.load_topic(t_slug)
-                            nodes = [n for n in t_obj.get("nodes", []) if not n.get("archived")]
-                            node_map = {n["id"]: n for n in nodes}
-                            for nd in nodes:
-                                if nd.get("id") == n_id:
-                                    enriched_node = dict(nd)
-                                    fsrs = FSRSState.from_dict(nd.get("fsrs"))
-                                    credited = DAGEngine.is_node_credited(nd)
-                                    enriched_node["is_due"] = bool(credited and fsrs.due and fsrs.due <= today_str)
-                                    enriched_node["is_unlocked"] = bool(not credited and DAGEngine.are_prerequisites_met(nd, node_map))
-                                    enriched_node["is_mastered"] = bool(credited and nd.get("state") == "review" and fsrs.reps > 0)
-                                    enriched_node["stability"] = fsrs.s
-                                    enriched_node["due"] = fsrs.due
-                                    enriched_node["reps"] = fsrs.reps
-                                    enriched_node["topic_slug"] = t_slug
-                                    enriched_node["topic_title"] = t_obj.get("title") or t_slug
-                                    enriched_node["action"] = next_item.get("action", "encode")
-                                    if next_item.get("probe"):
-                                        enriched_node["probe"] = next_item["probe"]
-                                    break
-                        if not enriched_node:
-                            enriched_node = next_item
-                            enriched_node["id"] = enriched_node.get("node") or enriched_node.get("id")
+                    due_items = res.get("due", [])
+                    new_items = res.get("unlocked_new", [])
+                    queue = new_items + due_items if mode == "learn" else due_items + new_items
+                    # A node with a sealed answer waits for its grade, so move on to the next one
+                    item = next((q for q in queue if (q["topic"], q["node"]) not in pending), None)
+                    view = None
+                    if item:
+                        t_obj = self.store.load_topic(item["topic"])
+                        view = next(n for n in self._dock_nodes(t_obj, pending) if n["id"] == item["node"])
 
                     self._send_json({
                         "ok": True,
-                        "next": enriched_node,
-                        "node": enriched_node,
-                        "action": enriched_node.get("action") if enriched_node else None,
-                        "due_count": res.get("due_count", 0),
-                        "due": res.get("due", []),
-                        "unlocked_new_count": res.get("unlocked_new_count", 0),
-                        "unlocked_new": res.get("unlocked_new", []),
+                        "node": view,
+                        "action": view["action"] if view else None,
+                        "due_count": len(due_items),
+                        "unlocked_new_count": len(new_items),
+                        "pending_count": sum(1 for (t_slug, _n) in pending if not slug or t_slug == slug),
                     })
                 except Exception as exc:
                     self._send_json({"error": str(exc)}, 500)
                 return
 
             if path == "/api/stash":
-                stashes = self.store.read_jsonl("stash.jsonl")
-                self._send_json({"ok": True, "stashes": stashes})
+                shown = ("sid", "topic", "node", "event_kind", "confidence", "captured_at")
+                self._send_json({
+                    "ok": True,
+                    "stashes": [{k: row.get(k) for k in shown} for row in self.store.read_jsonl("stash.jsonl")],
+                })
                 return
 
         self._send_json({"error": f"Not found: {path}"}, 404)
@@ -7931,6 +7964,13 @@ class MnemosyneStudyDockHandler(http.server.BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
+        if not self._is_own_page(api=True):
+            self._send_json({"error": "Refused: the Study Dock only answers its own page."}, 403)
+            return
+        # A cross-site form cannot send JSON, so insisting on it closes that route as well
+        if self.headers.get_content_type() != "application/json":
+            self._send_json({"error": "Content-Type must be application/json."}, 415)
+            return
         if not self.store:
             self._send_json({"error": "Store not bound"}, 500)
             return
@@ -7939,6 +7979,8 @@ class MnemosyneStudyDockHandler(http.server.BaseHTTPRequestHandler):
             content_len = int(self.headers.get("Content-Length", 0))
             body_bytes = self.rfile.read(content_len) if content_len > 0 else b"{}"
             body = json.loads(body_bytes.decode("utf-8"))
+            if not isinstance(body, dict):
+                raise ValueError("expected a JSON object")
         except Exception as exc:
             self._send_json({"error": f"Invalid JSON payload: {exc}"}, 400)
             return
@@ -7947,23 +7989,41 @@ class MnemosyneStudyDockHandler(http.server.BaseHTTPRequestHandler):
             self.store.ensure_initialized()
             if path == "/api/stash":
                 try:
-                    t_slug = body.get("topic")
-                    n_id = body.get("node")
-                    node_obj = None
-                    if t_slug and self.store.state_path("topics", f"{t_slug}.json").exists():
-                        t_data = self.store.load_topic(t_slug)
-                        node_obj = next((n for n in t_data.get("nodes", []) if n.get("id") == n_id), None)
-                    rec = StashEngine.create_record(body, node_lookup=node_obj)
+                    topic = self.store.load_topic(VaultGate.validate_slug(body.get("topic"), "topic"))
+                    n_id = VaultGate.validate_slug(body.get("node"), "node")
+                    view = next((n for n in self._dock_nodes(topic, self._pending_nodes()) if n["id"] == n_id), None)
+                    if view is None:
+                        raise ValidationError(f"Unknown node {n_id!r}.")
+                    if view["is_pending"]:
+                        raise ValidationError("An answer for this node is already sealed and waiting to be graded.")
+                    if view["answer_open"]:
+                        raise ValidationError("The answer to this node is on screen. Answer it again when it is next due.")
+                    if body.get("confidence") not in (1, 2, 3, 4):
+                        raise ValidationError("Choose your confidence (1 to 4) before committing.")
+                    node_obj = next(n for n in topic["nodes"] if n["id"] == n_id)
+                    # Claim and rubric come from the ledger: the page is never sent them before grading
+                    rec = StashEngine.create_record(
+                        {
+                            "topic": topic["slug"],
+                            "node": n_id,
+                            "probe": view["probe"],
+                            "production": body.get("production"),
+                            "thinking": body.get("thinking"),
+                            "confidence": body["confidence"],
+                            "kind": {"verify": "pretest", "transfer": "transfer", "review": "review"}.get(
+                                view["action"], "encode"
+                            ),
+                        },
+                        node_lookup=node_obj,
+                    )
                     stash_rows = self.store.read_jsonl("stash.jsonl")
-                    rec_dict = rec.to_dict()
-                    stash_rows.append(rec_dict)
+                    stash_rows.append(rec.to_dict())
                     self.store.write_jsonl(stash_rows, "stash.jsonl")
                     self._send_json({
                         "ok": True,
-                        "sid": rec_dict["sid"],
-                        "stash_sha256": rec_dict["stash_sha256"],
+                        "sid": rec.sid,
+                        "stash_sha256": rec.stash_sha256,
                         "pending": len(stash_rows),
-                        "record": rec_dict,
                     })
                 except Exception as exc:
                     self._send_json({"error": str(exc)}, 400)
@@ -8082,17 +8142,39 @@ def cmd_doctor(store: StateStore, args: argparse.Namespace) -> Dict[str, Any]:
                 issues.append(f"Topic {slug!r}: {exc.message}")
                 continue
 
-            if repair:
-                receipts = store.read_jsonl("receipts", f"{slug}.jsonl")
-                receipts_sorted = sorted(
-                    receipts,
-                    key=lambda r: (str(r.get("captured_at") or r.get("ts") or ""), str(r.get("id") or "")),
+            receipts = store.read_jsonl("receipts", f"{slug}.jsonl")
+            receipts_sorted = sorted(
+                receipts,
+                key=lambda r: (str(r.get("captured_at") or r.get("ts") or ""), str(r.get("id") or "")),
+            )
+            replayed: Dict[Any, str] = {}
+            earned: Set[Any] = set()
+            for r in receipts_sorted:
+                if r.get("source") == "frontier-probe":
+                    continue
+                score = int(r.get("score") or RATING_TO_G.get(str(r.get("rating") or "good"), 3))
+                blind = r.get("source") not in SELF_RATED_SOURCES
+                replayed[r.get("node")] = DAGEngine.next_node_state(replayed.get(r.get("node")), score, blind=blind)
+                if blind and score >= 3:
+                    earned.add(r.get("node"))
+            unearned = [
+                nd for nd in topic.get("nodes", [])
+                if (DAGEngine.is_node_learned(nd) and replayed.get(nd["id"]) != "review")
+                or ((nd.get("obsidian") or {}).get("status") == "permanent" and nd["id"] not in earned)
+            ]
+            if unearned and not repair:
+                issues.append(
+                    f"Topic {slug!r}: marked learned without a blind score of 3 or more: "
+                    f"{[nd['id'] for nd in unearned]}. Run `doctor --repair`, then `synthesize`."
                 )
+
+            if repair:
                 by_id = {nd["id"]: nd for nd in topic.get("nodes", [])}
                 for nd in topic.get("nodes", []):
                     nd["fsrs"] = FSRSState().to_dict()
                     nd["state"] = "new"
                     nd["last_sid"] = None
+                    nd.pop("implicit_credit", None)
 
                 for r in receipts_sorted:
                     nid = r.get("node")
@@ -8101,6 +8183,16 @@ def cmd_doctor(store: StateStore, args: argparse.Namespace) -> Dict[str, Any]:
                     nd = by_id[nid]
                     g = int(r.get("score") or RATING_TO_G.get(str(r.get("rating") or "good"), 3))
                     dt = parse_iso_date(r.get("captured_at") or r.get("ts")) or current_date()
+                    source = r.get("source")
+                    if source == "frontier-probe":
+                        # Older versions minted score-3 receipts for probe passes: provisional credit only
+                        if not DAGEngine.is_node_attempted(nd):
+                            nd["provisional"] = {
+                                "via": nid,
+                                "on": dt.isoformat(),
+                                "due": (dt + timedelta(days=int(((r.get("fsrs_transition") or {}).get("interval_days")) or 1))).isoformat(),
+                            }
+                        continue
                     new_fsrs, _, eff_g = FSRSEngine.apply_rating(
                         nd.get("fsrs"),
                         g,
@@ -8114,9 +8206,22 @@ def cmd_doctor(store: StateStore, args: argparse.Namespace) -> Dict[str, Any]:
                         error_class=r.get("error_class"),
                     )
                     nd["fsrs"] = new_fsrs.to_dict()
-                    nd["state"] = "learning" if eff_g == 1 else "review"
+                    blind = source not in SELF_RATED_SOURCES
+                    nd["state"] = DAGEngine.next_node_state(nd.get("state"), eff_g, blind=blind)
                     nd["last_sid"] = r.get("sid")
                     nd["last_production"] = r.get("production")
+                    if blind:
+                        nd.pop("provisional", None)
+                        if eff_g >= 3:
+                            DAGEngine.propagate_prerequisite_credit(topic, nid, weight=PREREQ_PROPAGATION_WEIGHT)
+
+                for nd in unearned:
+                    obs = nd.get("obsidian") or {}
+                    if obs.get("status") == "permanent" and nd["id"] not in earned:
+                        # The next synthesize moves the note back to the fleeting folder, prose included
+                        obs["status"] = "fleeting"
+                        obs["demoted_from"] = obs.get("note_path")
+                        nd["obsidian"] = obs
 
                 store.save_topic(topic)
                 repaired_topics.append(slug)
@@ -8228,7 +8333,7 @@ def cmd_decay(store: StateStore, args: argparse.Namespace) -> Dict[str, Any]:
     for slug in store.list_topic_slugs():
         t = store.load_topic(slug)
         for nd in t.get("nodes", []):
-            if nd.get("archived") or not DAGEngine.is_node_credited(nd):
+            if nd.get("archived") or not DAGEngine.is_node_attempted(nd):
                 continue
             fsrs = FSRSState.from_dict(nd.get("fsrs"))
             last_dt = parse_iso_date(fsrs.last) or current_date()
@@ -8730,10 +8835,29 @@ def cmd_selftest(_store: StateStore, _args: argparse.Namespace) -> Dict[str, Any
             check(pr3["teach_from"] == "step-5", "Teach plan anchored at step-5", "dag")
             check(pr3["probes_taken"] == 3 and pr3["probes_taken"] <= pr3["max_probes"], "Probe count within logarithmic bound", "dag")
 
-            # Verify prerequisite propagation (weight=0.5) occurred on step-1..step-3
+            # A probe pass is provisional: it unlocks the frontier but grades and graduates nothing
             t_loaded = store.load_topic("consensus-raft")
             by_id_loaded = {n["id"]: n for n in t_loaded["nodes"]}
-            check(by_id_loaded["step-3"].get("implicit_credit") == 0.5, "Prerequisite propagation recorded weight=0.5 on step-3", "dag")
+            check(all(DAGEngine.is_node_provisional(by_id_loaded[f"step-{i}"]) for i in range(1, 5)), "Probe pass marks step-1..step-4 provisional", "dag")
+            check(not any(DAGEngine.is_node_attempted(by_id_loaded[f"step-{i}"]) for i in range(1, 9)), "Probe pass leaves every node ungraded", "dag")
+            check(store.read_jsonl("receipts", "consensus-raft.jsonl") == [], "Probe pass writes no receipts", "dag")
+            check(DAGEngine.are_prerequisites_met(by_id_loaded["step-5"], by_id_loaded), "Provisional step-4 unlocks step-5", "dag")
+            check(not DAGEngine.are_prerequisites_met(by_id_loaded["step-6"], by_id_loaded), "Ungraded step-5 keeps step-6 locked", "dag")
+            nx_probe = cmd_next(store, argparse.Namespace(topic="consensus-raft", frontier_of=None, due=False, interleave=False))
+            check(nx_probe["due_count"] == 0 and [q["node"] for q in nx_probe["unlocked_new"]] == ["step-5"], "Only step-5 is offered as new after the probe", "dag")
+            os.environ["MNEMOSYNE_TODAY"] = by_id_loaded["step-1"]["provisional"]["due"]
+            nx_verify = cmd_next(store, argparse.Namespace(topic="consensus-raft", frontier_of=None, due=False, interleave=False))
+            check({(q["node"], q["action"]) for q in nx_verify["due"]} == {(f"step-{i}", "verify") for i in range(1, 5)}, "Provisional nodes come due for a first blind check", "dag")
+            os.environ["MNEMOSYNE_TODAY"] = "2026-10-18"
+
+            # The mastery rule: only a blind score >= 3 earns 'review'
+            for prev, score, blind, want in (
+                ("new", 1, True, "learning"), ("new", 2, True, "learning"), ("new", 3, True, "review"),
+                ("learning", 2, True, "learning"), ("learning", 4, True, "review"),
+                ("review", 2, True, "review"), ("review", 1, True, "learning"),
+                ("learning", 4, False, "learning"), ("review", 3, False, "review"), ("review", 1, False, "learning"),
+            ):
+                check(DAGEngine.next_node_state(prev, score, blind=blind) == want, f"{prev} + score {score} (blind={blind}) -> {want}", "dag")
 
             # ------------------------------------------------------------------
             # 5. FSRS-4.5 Analytical Equations, Slip Floor & Dose Caps
@@ -8930,6 +9054,27 @@ def cmd_selftest(_store: StateStore, _args: argparse.Namespace) -> Dict[str, Any
                 "stash_receipt",
             )
 
+            # No sealed answer, no score
+            for label, bad_payload in (
+                ("topic and node only", {"topic": "consensus-raft", "node": "step-6", "score": 4, "production": "trust me"}),
+                ("unknown sid", {"sid": "direct-1", "topic": "consensus-raft", "node": "step-6", "score": 4}),
+            ):
+                check_raises(
+                    lambda b=bad_payload: cmd_receipt(store, argparse.Namespace(file=None, json=json.dumps(b))),
+                    ValidationError, 1, f"Receipt without a sealed answer rejected ({label})", "stash_receipt",
+                )
+            sealed_6 = cmd_stash(store, argparse.Namespace(action="add", file=None, json=json.dumps({"topic": "consensus-raft", "node": "step-6", "production": "Draft", "confidence": 2})))
+            for label, extra in (
+                ("missing stash_sha256", {}),
+                ("different node", {"stash_sha256": sealed_6["stash_sha256"], "node": "step-7"}),
+                ("different production", {"stash_sha256": sealed_6["stash_sha256"], "production": "Better draft"}),
+            ):
+                check_raises(
+                    lambda e=extra: cmd_receipt(store, argparse.Namespace(file=None, json=json.dumps({"sid": sealed_6["sid"], "score": 4, **e}))),
+                    ValidationError, 1, f"Receipt that differs from its sealed answer rejected ({label})", "stash_receipt",
+                )
+            cmd_stash(store, argparse.Namespace(action="pop", sid=sealed_6["sid"]))
+
             # Test stash pop & clear
             s_tmp = cmd_stash(
                 store,
@@ -9014,7 +9159,7 @@ def cmd_selftest(_store: StateStore, _args: argparse.Namespace) -> Dict[str, Any
             # ------------------------------------------------------------------
             synth_res = cmd_synthesize(store, argparse.Namespace(topic="consensus-raft", all_nodes=False))
             check(synth_res["ok"] is True, "cmd_synthesize succeeds", "md_sync")
-            check(synth_res["compiled_notes_count"] == 5, "5 credited nodes (step-1..step-5) compiled to Markdown", "md_sync")
+            check(synth_res["compiled_notes_count"] == 1, "Only the answered node (step-5) is compiled; provisional nodes get no note", "md_sync")
 
             moc_file = test_vault / "00 - Maps of Content" / "Raft Distributed Consensus MoC.md"
             check(moc_file.is_file(), "Topic MoC.md created in 00 - Maps of Content/", "md_sync")
@@ -9088,7 +9233,7 @@ def cmd_selftest(_store: StateStore, _args: argparse.Namespace) -> Dict[str, Any
 
             # OPT-01 Fast-Path: Unchanged notes are skipped in O(1) via os.stat()
             sr_fast = cmd_sync_sr(store, argparse.Namespace(topic="consensus-raft"))
-            check(sr_fast["fast_skipped"] == 5 and sr_fast["reconciled_count"] == 0, "OPT-01 stat() fast-path skips all 5 unchanged notes", "md_sync")
+            check(sr_fast["fast_skipped"] == 1 and sr_fast["reconciled_count"] == 0, "OPT-01 stat() fast-path skips the unchanged note", "md_sync")
 
             # Reverse sync-sr: Simulate an external review in Obsidian SR plugin (sr-due changed, sr-ease increased by +10 -> Easy G=4)
             mod_sr_text = re_text.replace("sr-due: 2026-10-22", "sr-due: 2026-10-30").replace("sr-interval: 4", "sr-interval: 12").replace("sr-ease: 221", "sr-ease: 231")
@@ -9415,6 +9560,132 @@ def cmd_selftest(_store: StateStore, _args: argparse.Namespace) -> Dict[str, Any
             check(en_res["ok"] is True and "elaboration_question" in en_res["updated_fields"], "cmd_edit_node updates non-schedule fields", "cli_extras")
 
             # ------------------------------------------------------------------
+            # 9b. Mastery rule end to end, doctor migration, Study Dock over real HTTP
+            # ------------------------------------------------------------------
+            mini_nodes = [
+                {
+                    "id": nid, "title": f"Mini {nid.upper()}", "kind": "concept", "edges": {"requires": reqs},
+                    "claim": f"SECRET-claim-{nid}", "probe": f"Why {nid}?", "rubric": [f"SECRET-rubric-{nid}"],
+                    "unconditional_truth": f"SECRET-truth-{nid}", "motivated_discovery": f"SECRET-story-{nid}",
+                }
+                for nid, reqs in (("aa", []), ("bb", ["aa"]))
+            ]
+            mini_file = tmp_root / "mini.json"
+            mini_file.write_text(json.dumps({"slug": "mini", "title": "Mini", "domain": "Test", "note_target": "04 - Permanent", "nodes": mini_nodes}), encoding="utf-8")
+            cmd_validate_dag(store, argparse.Namespace(file=str(mini_file), json=None, topic=None, allow_stem_overlap=True, dry_run=False, replace=False, extend=False))
+
+            def mini_node(nid: str) -> Dict[str, Any]:
+                return next(n for n in store.load_topic("mini")["nodes"] if n["id"] == nid)
+
+            def mini_new() -> List[str]:
+                res = cmd_next(store, argparse.Namespace(topic="mini", frontier_of=None, due=False, interleave=False))
+                return [q["node"] for q in res["unlocked_new"]]
+
+            def mini_grade(nid: str, score: int, day: str) -> None:
+                sealed = cmd_stash(store, argparse.Namespace(action="add", file=None, json=json.dumps({
+                    "topic": "mini", "node": nid, "production": f"Answer on {day}", "confidence": 2, "captured_at": f"{day}T10:00:00Z",
+                })))
+                cmd_receipt(store, argparse.Namespace(file=None, json=json.dumps({
+                    "sid": sealed["sid"], "stash_sha256": sealed["stash_sha256"], "score": score, "confidence": 4,
+                })))
+
+            def mini_synth() -> None:
+                cmd_synthesize(store, argparse.Namespace(topic="mini", all_nodes=False))
+
+            mini_perm = test_vault / "04 - Permanent" / "Mini AA.md"
+            mini_fleet = test_vault / "05 - Fleeting" / "mnemosyne" / "Mini" / "Mini AA.md"
+
+            mini_grade("aa", 1, "2026-10-10")
+            check(mini_new() == [], "Score 1 does not unlock the dependent", "mastery")
+            mini_grade("aa", 2, "2026-10-11")
+            check(mini_node("aa")["state"] == "learning" and mini_new() == [], "Score 1 then 2 stays learning and unlocks nothing", "mastery")
+            check(store.read_jsonl("receipts", "mini.jsonl")[-1]["confidence"] == 2, "Receipt keeps the confidence sealed with the answer", "mastery")
+            mini_synth()
+            check(mini_fleet.is_file() and not mini_perm.exists(), "Score 1 then 2 stays a fleeting note", "mastery")
+
+            # A ledger written before this rule: a node marked learned and permanent after scores 1 then 2
+            mini_fleet.write_text(mini_fleet.read_text(encoding="utf-8") + "\nMy own margin note.\n", encoding="utf-8")
+            legacy = store.load_topic("mini")
+            legacy["nodes"][0]["state"] = "review"
+            store.save_topic(legacy)
+            mini_synth()
+            check(mini_perm.is_file() and not mini_fleet.exists(), "Legacy state reproduces the unearned permanent note", "mastery")
+            doc_plain = cmd_doctor(store, argparse.Namespace(repair=False))
+            check(any("'aa'" in i and "'mini'" in i for i in doc_plain["issues"]), "doctor reports the unearned node", "mastery")
+            cmd_doctor(store, argparse.Namespace(repair=True))
+            check(mini_node("aa")["state"] == "learning", "doctor --repair returns the node to learning", "mastery")
+            mini_synth()
+            check(mini_fleet.is_file() and not mini_perm.exists(), "Unearned note moves back to fleeting without a duplicate", "mastery")
+            check("My own margin note." in mini_fleet.read_text(encoding="utf-8"), "The user's own prose survives the move back", "mastery")
+            check(not any("'mini'" in i for i in cmd_doctor(store, argparse.Namespace(repair=False))["issues"]), "doctor is clean after the repair", "mastery")
+
+            MnemosyneStudyDockHandler.store = store
+            dock = http.server.HTTPServer(("127.0.0.1", 0), MnemosyneStudyDockHandler)
+            dock_port = dock.server_address[1]
+
+            def dock_req(method: str, path: str, body: Any = None, **headers: str) -> Tuple[int, str, Any]:
+                conn = http.client.HTTPConnection("127.0.0.1", dock_port, timeout=5)
+                hdrs = {k.replace("_", "-"): v for k, v in headers.items()}
+                if body is not None:
+                    hdrs.setdefault("Content-Type", "application/json")
+                conn.request(method, path, body=json.dumps(body) if body is not None else None, headers=hdrs)
+                dock.handle_request()  # one request at a time, so no server thread is needed
+                resp = conn.getresponse()
+                out = (resp.status, resp.read().decode("utf-8"), resp.headers)
+                conn.close()
+                return out
+
+            try:
+                own = f"http://127.0.0.1:{dock_port}"
+                answer = {"topic": "mini", "node": "aa", "production": "Dock answer", "confidence": 3}
+                stash_before = store.read_jsonl("stash.jsonl")
+                for label, hdrs in (
+                    ("foreign Origin", {"Origin": "https://evil.example"}),
+                    ("null Origin", {"Origin": "null"}),
+                    ("another local port", {"Origin": "http://127.0.0.1:1"}),
+                    ("cross-site fetch", {"Sec_Fetch_Site": "cross-site"}),
+                    ("rebound Host", {"Host": f"evil.example:{dock_port}"}),
+                ):
+                    check(dock_req("POST", "/api/stash", answer, **hdrs)[0] == 403, f"Dock refuses a write from {label}", "dock_http")
+                    check(dock_req("GET", "/api/topic?slug=mini", **hdrs)[0] == 403, f"Dock refuses a read from {label}", "dock_http")
+                check(dock_req("GET", "/", Host="evil.example")[0] == 403, "Dock page refuses a foreign Host", "dock_http")
+                check(dock_req("POST", "/api/stash", answer, Content_Type="text/plain")[0] == 415, "Dock refuses a form-style content type", "dock_http")
+                check(dock_req("OPTIONS", "/api/stash", Origin="https://evil.example")[0] >= 400, "Dock grants no CORS preflight", "dock_http")
+                check(store.read_jsonl("stash.jsonl") == stash_before, "Refused requests change nothing", "dock_http")
+
+                st, page, page_h = dock_req("GET", "/")
+                check(st == 200 and page_h["X-Frame-Options"] == "DENY" and page_h["Access-Control-Allow-Origin"] is None, "Dock page is served unframeable and without CORS", "dock_http")
+                check(page.index('id="probeStem"') < page.index('id="unconditionalTruth"'), "The question comes before the answer", "dock_http")
+                check('conf-btn selected' not in page and "let selectedConfidence = null" in page, "No confidence is preselected", "dock_http")
+
+                # aa came due after its score-2 answer; bb is locked and was never answered
+                os.environ["MNEMOSYNE_TODAY"] = "2026-10-30"
+                for path in ("/api/topics", "/api/topic?slug=mini", "/api/next?slug=mini", "/api/node?topic=mini&node=aa", "/api/node?topic=mini&node=bb"):
+                    st, text, _ = dock_req("GET", path)
+                    check(st == 200 and "SECRET" not in text, f"{path} does not reveal an ungraded answer", "dock_http")
+                check(dock_req("POST", "/api/stash", {**answer, "confidence": None}, Origin=own)[0] == 400, "Dock requires a confidence", "dock_http")
+                st, text, _ = dock_req("POST", "/api/stash", answer, Origin=own, Sec_Fetch_Site="same-origin")
+                check(st == 200 and "SECRET" not in text, "The dock's own page can seal an answer, and the reply reveals nothing", "dock_http")
+                check(dock_req("POST", "/api/stash", answer, Origin=own)[0] == 400, "A second answer waits for the first one's grade", "dock_http")
+                st, text, _ = dock_req("GET", "/api/node?topic=mini&node=aa")
+                check(json.loads(text)["node"]["is_pending"] and "SECRET" not in text, "A sealed answer keeps the node closed", "dock_http")
+                check("SECRET" not in dock_req("GET", "/api/stash")[1], "/api/stash lists no claims or rubrics", "dock_http")
+                check(json.loads(dock_req("GET", "/api/next?slug=mini")[1])["node"] is None, "Next skips a node that waits for its grade", "dock_http")
+
+                sealed_dock = store.read_jsonl("stash.jsonl")[-1]
+                check(sealed_dock["rubric"] == ["SECRET-rubric-aa"] and sealed_dock["event_kind"] == "review", "Rubric and kind are filled in from the ledger", "dock_http")
+                cmd_receipt(store, argparse.Namespace(file=None, json=json.dumps({
+                    "sid": sealed_dock["sid"], "stash_sha256": sealed_dock["stash_sha256"], "score": 3,
+                })))
+                view_aa = json.loads(dock_req("GET", "/api/node?topic=mini&node=aa")[1])["node"]
+                check(view_aa["status"] == "learned" and view_aa["answer"]["unconditional_truth"] == "SECRET-truth-aa", "The answer opens once graded", "dock_http")
+                check(dock_req("POST", "/api/stash", answer, Origin=own)[0] == 400, "No new answer while the solution is on screen", "dock_http")
+                check(mini_new() == ["bb"], "A blind score of 3 unlocks the dependent", "mastery")
+            finally:
+                dock.server_close()
+                os.environ["MNEMOSYNE_TODAY"] = "2026-10-18"
+
+            # ------------------------------------------------------------------
             # 10. Gold Calibration Set & Latency Gate (< 150ms per command)
             # ------------------------------------------------------------------
             gold_file = gate.repo_root / "gold" / "assessor-gold.jsonl"
@@ -9539,7 +9810,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_un.add_argument("pos_node", nargs="?", default=None, help="Node ID")
     p_un.add_argument("--topic", "-t", default=None, help="Topic slug")
     p_un.add_argument("--node", "-n", default=None, help="Node ID")
-    p_un.add_argument("--force", action="store_true", help="Force unlock even if prerequisites are uncredited")
+    p_un.add_argument("--force", action="store_true", help="Force unlock even if prerequisites are not learned yet")
 
     # stash
     p_sh = sub.add_parser("stash", help="Manage ungraded learner production stash and zero-context assessor exports")

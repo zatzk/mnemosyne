@@ -68,11 +68,13 @@ For each due node in the queue, select the retrieval modality based on the node'
 1. **Mature Node Transfer Probe (`fsrs.s >= 21.0` or `fsrs.reps >= 3` with `lapses == 0` AND `transfer_probe` defined):**
    - Serve `node.transfer_probe` instead of `node.probe` (`event_kind: "transfer"`).
    - Tell the learner once: *"This concept has held for over three weeks—let's test whether the invariant fires in a new scenario."*
-2. **Procedure Node (`node.kind == "procedure"`):**
+2. **First Blind Check (`action: "verify"`):**
+   - The node was only credited by a frontier probe and has never been graded. Serve `node.probe` cold (`event_kind: "pretest"`); `score >= 3` makes it learned, anything lower puts it in `learning` and locks the nodes that depend on it.
+3. **Procedure Node (`node.kind == "procedure"`):**
    - Generate a **fresh isomorphic algorithmic variant** from `node.practice.problem_frame` (new numerical values/parameters, identical structural mechanism; never re-serve the exact stored numbers).
    - Pre-verify your expected answer key silently via `python3 "$MNEMOSYNE" verify-expr`.
    - If a confusable sibling in `practice.discriminates_from` is also due, serve them adjacently and ask the **naming step** first (*"Which technique applies here, and what structural feature tells you?"*) while hiding the node ID in the progress header.
-3. **Standard Concept or Fact Node (`concept` / `fact`):**
+4. **Standard Concept or Fact Node (`concept` / `fact`):**
    - Serve `node.probe` cold as open free-recall—zero multiple-choice menus, zero hints in the prompt.
    - If the node has an already-encoded `contrasts_with` sibling, you may optionally open with a brief 2-instance discrimination check without leaking either claim's wording.
 
