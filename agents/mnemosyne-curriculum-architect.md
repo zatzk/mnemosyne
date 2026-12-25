@@ -16,8 +16,7 @@ Before executing any CLI validation or ingestion, resolve `$MNEMOSYNE`:
 
 ```bash
 for d in "$MNEMOSYNE_ROOT" "$CLAUDE_PLUGIN_ROOT" "$ZCODE_PLUGIN_ROOT" "$OPENCODE_PLUGIN_ROOT" \
-         "$PWD" "$(git rev-parse --show-toplevel 2>/dev/null)" \
-         "/home/ozymandias/Code/mnemosyne"; do
+         "$PWD" "$(git rev-parse --show-toplevel 2>/dev/null)"; do
   [ -n "$d" ] && [ -f "$d/scripts/mnemosyne.py" ] && MNEMOSYNE="$d/scripts/mnemosyne.py" && break
 done
 [ -n "$MNEMOSYNE" ] || { echo "mnemosyne: engine not found" >&2; exit 2; }

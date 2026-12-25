@@ -2,13 +2,13 @@
 
 > **Learn from Unconditional Truths. Derive by 3Blue1Brown Motivated Discovery. Verify via Blind Zero-Context Assessment. Schedule with Deterministic 3-Way FSRS-4.5 Sync (`Mnemosyne` $\leftrightarrow$ `obsidian-spaced-repetition` $\leftrightarrow$ `AnkiConnect`). Graduate from Fleeting Study Drafts into a Living Obsidian Zettelkasten.**
 
-`mnemosyne` is an air-gapped, CLI-first, Obsidian-native AI Study Engine and Skills Harness that unifies the epistemological teaching philosophy of **`amosblomqvist/learn`** with the cognitive science, cryptographic claim-check blind grading, and FSRS-4.5 scheduling engine of **`nagisanzenin/engram`**.
+`mnemosyne` is a local-first, CLI-first, Obsidian-native AI Study Engine and Skills Harness that unifies the epistemological teaching philosophy of **`amosblomqvist/learn`** with the cognitive science, cryptographic claim-check blind grading, and FSRS-4.5 scheduling engine of **`nagisanzenin/engram`**.
 
 ---
 
 ## 1. System Architecture & C4 Component Topology
 
-All state transitions, Study Inbox management (`inbox add` / `inbox list`), DAG validation, binary-search frontier bracketing, cryptographic Claim-Check stashing (`stash_sha256`), FSRS-4.5 mathematical scheduling, 3-Way Spaced Repetition reconciliation (`sync-sr` for `obsidian-spaced-repetition` + `sync-anki` for local AnkiConnect `http://127.0.0.1:8765`), Optimistic Concurrency Control (OCC), and Full Zettelkasten Graduation (`05 - Fleeting/mnemosyne/<Topic>/` $\rightarrow$ `02 - Areas/` or `04 - Permanent/`) are executed deterministically by a single zero-dependency Python 3.10+ standard-library CLI engine (`scripts/mnemosyne.py`).
+All state transitions, Study Inbox management (`inbox add` / `inbox list`), DAG validation, binary-search frontier bracketing, cryptographic Claim-Check stashing (`stash_sha256`), FSRS-4.5 mathematical scheduling, 3-Way Spaced Repetition reconciliation (`sync-sr` for `obsidian-spaced-repetition` + `sync-anki` for local AnkiConnect `http://127.0.0.1:8765`), Optimistic Concurrency Control (OCC), and Full Zettelkasten Graduation (`05 - Fleeting/mnemosyne/<Topic>/` $\rightarrow$ `02 - Areas/` or `04 - Permanent/`) are executed deterministically by a single zero-dependency Python 3.10+ standard-library CLI engine (`scripts/mnemosyne.py`). It works with any vault folder, and keeps the study ledger there as plain files or, if you choose, in SQLite or PostgreSQL ([section 4](#where-the-ledger-is-kept)).
 
 ```mermaid
 flowchart TB
@@ -39,13 +39,13 @@ flowchart TB
         MDCompiler["Span-Preserving YAML, Fleeting Drafts & Graduation Compiler\n(OCC st_mtime_ns + mnemosyne_body_hash)"]
     end
 
-    subgraph Vault["Canonical Obsidian Vault (MNEMOSYNE_VAULT_PATH)"]
-        Ledger[("99 - Meta/mnemosyne-state/\nlearner-model.json, topics/*.json,\nreceipts/*.jsonl, stash.jsonl, conflicts/")]
+    subgraph Vault["Your Obsidian Vault (config / MNEMOSYNE_VAULT_PATH / --vault)"]
+        Ledger[("99 - Meta/mnemosyne-state/\nlearner-model.json, topics/*.json,\nreceipts/*.jsonl, stash.jsonl, conflicts/\n(or SQLite / PostgreSQL)")]
         Attach[("99 - Meta/attachments/\n<topic>-<node>.svg | -explorable.html")]
         FleetingMnem[("05 - Fleeting/mnemosyne/\ninbox/ (Study Seeds)\n<Topic>/<Node Title>.md (status: fleeting — NOT in Anki)")]
         MOCs[("00 - Maps of Content/\n<Topic> MoC.md")]
         Notes[("02 - Areas/ & 04 - Permanent/\nGraduated Zettelkasten Notes (status: permanent)")]
-        Sanctuary[("05 - Fleeting/quicknotes/ (Omarchy Widget)\n05 - Fleeting/* (outside mnemosyne/) | .git/ | .obsidian/\n[INVIOLABLE SANCTUARY — EXIT CODE 2]")]
+        Sanctuary[("05 - Fleeting/quicknotes/ (Private Notes)\n05 - Fleeting/* (outside mnemosyne/) | .git/ | .obsidian/\n[INVIOLABLE SANCTUARY — EXIT CODE 2]")]
     end
 
     subgraph AnkiLocal["Local Anki Desktop + AnkiConnect (127.0.0.1:8765)"]
@@ -73,11 +73,11 @@ flowchart TB
 mnemosyne/
 ├── .claude-plugin/
 │   └── plugin.json                          # Plugin manifest (v1.0.0)
-├── .gitmodules                              # Git submodule: vault -> git@github.com:zatzk/Obsidian.git
-├── .gitignore                               # Ignores .mnemosyne_tmp_*, .mnemosyne.lock, __pycache__/
+├── .gitignore                               # Ignores study data, vaults, temporary and lock files
 ├── README.md                                # Architecture, CLI reference, Vault & AnkiConnect guide
 ├── scripts/
-│   └── mnemosyne.py                         # Zero-dependency Python 3.10+ deterministic engine
+│   ├── mnemosyne.py                         # Zero-dependency Python 3.10+ deterministic engine
+│   └── mnemosyne_storage.py                 # Optional database ledger (SQLite, PostgreSQL)
 ├── skills/
 │   ├── _shared/
 │   │   ├── pedagogy.md                      # Unconditional Truths, 3B1B Discovery, Binary-Search Probe, 8-Beat Loop
@@ -121,24 +121,56 @@ mnemosyne/
 8. **Tri-Modal Self-Verifying Visuals (`RN-08`):** Visual subagents cap render-and-inspect loops at 3 iterations: `mnemosyne-mermaid-maker` outputs native ```` ```mermaid ```` fences; `mnemosyne-svg-maker` outputs verified SVGs to `99 - Meta/attachments/`; `mnemosyne-artifact-smith` outputs 100% offline CSP-locked HTML explorables to `99 - Meta/attachments/`.
 9. **3-Way Spaced Repetition Sync (`RN-09`, `ASR-05`, `SEC-ANKI-01`):** Bi-directional synchronization across **Mnemosyne FSRS-4.5**, **`obsidian-spaced-repetition`** (`sync-sr`), and **AnkiConnect** (`sync-anki` on `http://127.0.0.1:8765`).
 10. **Inviolable Vault Sanctuary & Full Zettelkasten Graduation (`RN-10`, `CON-03`):**
-    - `VaultGate` enforces a hard block (`sys.exit(2)`) on `05 - Fleeting/quicknotes/` (Omarchy QuickNote widget in `~/.config/omarchy/shell.json`), any path inside `05 - Fleeting/` outside `05 - Fleeting/mnemosyne/`, `.git/`, and `.obsidian/`.
+    - `VaultGate` enforces a hard block (`sys.exit(2)`) on `05 - Fleeting/quicknotes/` (your private quick notes), any path inside `05 - Fleeting/` outside `05 - Fleeting/mnemosyne/`, `.git/`, and `.obsidian/`.
     - `05 - Fleeting/mnemosyne/` hosts the Study Inbox (`05 - Fleeting/mnemosyne/inbox/`) and fleeting study drafts (`05 - Fleeting/mnemosyne/<Topic>/<Node Title>.md`, `status: fleeting`), which automatically graduate to `02 - Areas/` or `04 - Permanent/` (`status: permanent`) upon passing blind assessment (`score >= 3`).
 
 ---
 
 ## 4. Obsidian Vault Setup, Sanctuary Partition & Zettelkasten Graduation
 
-Mnemosyne resolves the canonical Obsidian Vault via `MNEMOSYNE_VAULT_PATH` (defaulting to `/home/ozymandias/GoogleDrive/Obsidian/Vault` when present, or the repository submodule `./vault/Vault`):
+Tell Mnemosyne once where your notes are. Any folder works, new or existing:
 
 ```bash
-export MNEMOSYNE_VAULT_PATH="/home/ozymandias/GoogleDrive/Obsidian/Vault"
+python3 scripts/mnemosyne.py config set vault "/path/to/your/vault"
 python3 scripts/mnemosyne.py init
 python3 scripts/mnemosyne.py doctor
 ```
 
+Settings are saved in `~/.config/mnemosyne/config.json`. An environment variable wins over that file, and a command-line flag wins over both. There is no built-in default: without a vault, commands stop with an error.
+
+| Setting | Environment variable | Flag |
+| :--- | :--- | :--- |
+| `vault` | `MNEMOSYNE_VAULT_PATH` | `--vault` |
+| `database` | `MNEMOSYNE_DATABASE_URL` | `--database` |
+| `workspace` | `MNEMOSYNE_WORKSPACE` | `--workspace` |
+
+### Where the ledger is kept
+
+The ledger is your topics, answers, scores and review dates. By default it is plain files in the vault, under `99 - Meta/mnemosyne-state/`, and nothing leaves your machine. It can be kept in a database instead. Notes, diagrams and canvases always stay files in the vault.
+
+| Storage | URL | Needs |
+| :--- | :--- | :--- |
+| Files (default) | none | nothing |
+| SQLite | `sqlite:///absolute/path/study.db` | nothing |
+| PostgreSQL, including hosted services such as Supabase, Neon or RDS | `postgresql://user@host:5432/dbname` | `pip install 'psycopg[binary]'` |
+
+```bash
+python3 scripts/mnemosyne.py config set database "postgresql://user@host:5432/dbname"
+python3 scripts/mnemosyne.py storage copy --from files   # bring your existing ledger along
+python3 scripts/mnemosyne.py storage status
+```
+
+- **`storage copy`** copies between any two places: a database URL, a ledger folder, or `files` for the vault's own folder. It checks the copy, never changes the source, and refuses a target that already holds study data.
+- **Privacy:** with a remote database, your answers and scores are stored on that server. Remote PostgreSQL connections are always encrypted (`sslmode=require`) unless the URL or `PGSSLMODE` says otherwise. To also check the server's identity, add `?sslmode=verify-full&sslrootcert=system`, or name your provider's certificate file in `sslrootcert`.
+- **Passwords:** keep them out of the command line. PostgreSQL reads them from `~/.pgpass`, or set the whole URL in `MNEMOSYNE_DATABASE_URL`. The config file is readable only by you, and Mnemosyne never prints a password.
+- **Tables:** PostgreSQL tables live in their own `mnemosyne` schema, created on first use. Each command is one transaction, so an interrupted command saves nothing to the ledger.
+- **Workspaces:** learners who share a database each set a different `workspace`. This keeps their data apart but is not access control: anyone with the database password can read every workspace.
+- **Sandboxes:** `--vault` or `--state-dir` without `--database` uses that folder's own files, so a trial run never writes to your configured database.
+- **Other databases:** add a class to `scripts/mnemosyne_storage.py`. `--database <url> selftest` then runs the whole test suite against it in a temporary workspace.
+
 | Vault Path | Role, Lifecycle Stage & Access Policy |
 | :--- | :--- |
-| **`05 - Fleeting/quicknotes/`** *(and `05 - Fleeting/*` outside `mnemosyne/`)* | **INVIOLABLE SANCTUARY — Hard Exit Code `2` on any access attempt.** Reserved for the user's Omarchy QuickNote widget (`~/.config/omarchy/shell.json`) and private fleeting notes. |
+| **`05 - Fleeting/quicknotes/`** *(and `05 - Fleeting/*` outside `mnemosyne/`)* | **INVIOLABLE SANCTUARY — Hard Exit Code `2` on any access attempt.** Reserved for your own quick notes and private fleeting notes. |
 | **`05 - Fleeting/mnemosyne/inbox/`** | **Study Inbox (`inbox add` / `inbox list`):** Raw study ideas, questions, and reading notes dropped by the user or CLI to be picked up by `/coach` and `/learn`. |
 | **`05 - Fleeting/mnemosyne/<Topic>/<Node Title>.md`** | **Fleeting Study Drafts (`status: fleeting`):** In-progress / unmastered nodes (`learning`, `relearning`, `score <= 2`, or stashed drafts). **Never pushed to Anki before comprehension.** |
 | **`00 - Maps of Content/<Topic> MoC.md`** | Auto-synthesized Topic Maps of Content with Mermaid dependency graphs (`✅`, `🔄`, `🔒`) and `[[Wikilinks]]`. |
@@ -147,7 +179,7 @@ python3 scripts/mnemosyne.py doctor
 | **`04 - Permanent/Visualizations/Canvases/<Topic>.canvas`** | **Native Obsidian Canvas (RFC-002):** Interactive visual knowledge graph with topological layered layout, KaTeX math cards, mastery status badges (`✅`, `🔄`, `🎯`, `🔒`), and multi-premise prerequisite hyperedges. |
 | **`99 - Meta/00 - Templates/`** | Read-only note templates. |
 | **`99 - Meta/attachments/`** | Verified `.svg` diagrams, interactive `-explorable.html` files, and `report.html`. |
-| **`99 - Meta/mnemosyne-state/`** | Authoritative JSON/JSONL ledger (`learner-model.json`, `topics/*.json`, `receipts/*.jsonl`, `stash.jsonl`, `misconceptions.json`, `experiments.json`, `conflicts/`). It holds your answers and scores, so the local copy in this repository (`state/`) is git-ignored. |
+| **`99 - Meta/mnemosyne-state/`** | Authoritative JSON/JSONL ledger (`learner-model.json`, `topics/*.json`, `receipts/*.jsonl`, `stash.jsonl`, `misconceptions.json`, `experiments.json`, `conflicts/`). With a database configured, only `conflicts/` is written here. |
 | **`.git/`**, **`.obsidian/`** | **INVIOLABLE SANCTUARY — Hard Exit Code `2` on any access attempt.** |
 
 ### Full Zettelkasten Graduation Lifecycle
@@ -217,9 +249,9 @@ Running `python3 scripts/mnemosyne.py sync-sr` (also invoked automatically befor
 
 ### Standard Exit Codes
 - **`0` (`OK`):** Command succeeded deterministically (including `sync-anki` graceful `skipped_offline` mode when Anki Desktop is closed).
-- **`1` (`Validation / State Error`):** Invalid DAG, cycle detected, rubric stem-mirroring, `stash_sha256` mismatch, invalid arguments, or `sync-anki --strict` when Anki is offline.
+- **`1` (`Validation / State Error`):** Invalid DAG, cycle detected, rubric stem-mirroring, `stash_sha256` mismatch, invalid arguments, no vault configured, a database that cannot be reached, or `sync-anki --strict` when Anki is offline.
 - **`2` (`Security / Sanctuary / Air-Gap Violation`):** Attempted access to `05 - Fleeting/quicknotes/`, any path in `05 - Fleeting/` outside `05 - Fleeting/mnemosyne/`, `.git/`, `.obsidian/`, path traversal outside Vault, non-loopback `--anki-url` (`SEC-ANKI-01`), or forbidden CSP/AST constructs.
-- **`3` (`Concurrency / Corrupted Markdown Conflict`):** `.mnemosyne.lock` timeout or malformed YAML frontmatter / mismatched `<!-- mnemosyne:start/end -->` markers on an existing target note (never clobbers user files).
+- **`3` (`Concurrency / Corrupted Markdown Conflict`):** ledger lock timeout (file or database) or malformed YAML frontmatter / mismatched `<!-- mnemosyne:start/end -->` markers on an existing target note (never clobbers user files).
 
 ### Command Summary
 
@@ -229,7 +261,9 @@ python3 scripts/mnemosyne.py init
 python3 scripts/mnemosyne.py inbox list
 python3 scripts/mnemosyne.py inbox add --title "Raft Pre-Vote Extension" --file /tmp/inbox-note.md
 python3 scripts/mnemosyne.py doctor [--repair]
-python3 scripts/mnemosyne.py selftest
+python3 scripts/mnemosyne.py config [set|unset] [vault|database|workspace] [<value>]
+python3 scripts/mnemosyne.py storage [status | copy --from <place> --to <place>]
+python3 scripts/mnemosyne.py [--database <url>] selftest
 
 # 2. Curriculum DAG Validation & Management
 python3 scripts/mnemosyne.py validate-dag --file /tmp/topic-dag.json
@@ -283,10 +317,10 @@ This tutorial shows both **(A) how to use `mnemosyne` in your daily workflow** w
 ### Part A: Your Daily Study Playbook (Agent Skills + Obsidian + Anki)
 
 #### 1. Capture Study Ideas Anytime (`Study Inbox` vs. `QuickNotes`)
-- **Daily/Work QuickNotes (`05 - Fleeting/quicknotes/`):** Keep using your Omarchy top-bar QuickNote widget as usual. `mnemosyne` treats `05 - Fleeting/quicknotes/` as an inviolable sanctuary (Exit Code `2`) and will never read or touch it.
+- **Daily/Work QuickNotes (`05 - Fleeting/quicknotes/`):** Keep taking quick notes as usual. `mnemosyne` treats `05 - Fleeting/quicknotes/` as an inviolable sanctuary (Exit Code `2`) and will never read or touch it.
 - **Study Inbox (`05 - Fleeting/mnemosyne/inbox/`):** Whenever you encounter a concept, paper, algorithm, or bug you want to study later, drop a note in `05 - Fleeting/mnemosyne/inbox/` inside Obsidian, or run:
   ```bash
-  python3 /home/ozymandias/Code/mnemosyne/scripts/mnemosyne.py inbox add \
+  python3 scripts/mnemosyne.py inbox add \
     --title "B-Tree vs LSM-Tree Write Amplification" \
     --text "Compare write amplification, read amplification, and space amplification between B+Trees and RocksDB LSM-Trees."
   ```
@@ -367,7 +401,7 @@ Want to see the entire Zettelkasten graduation, FSRS-4.5 scheduling, `obsidian-s
 #### Step 1: Create a Sandbox Vault & Add a Study Inbox Idea
 ```bash
 export TUTORIAL_VAULT="$(mktemp -d /tmp/mnemosyne-tutorial-XXXXXX)"
-export MNEMOSYNE="python3 /home/ozymandias/Code/mnemosyne/scripts/mnemosyne.py --vault $TUTORIAL_VAULT"
+export MNEMOSYNE="python3 $PWD/scripts/mnemosyne.py --vault $TUTORIAL_VAULT"
 
 # Initialize Vault structure and state ledger
 $MNEMOSYNE init

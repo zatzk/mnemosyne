@@ -21,5 +21,10 @@ Thumbs.db
 *.swo
 /tmp/
 
-# Local mirror of the study ledger: personal answers and scores, never published
+# Study data and vaults hold personal answers and notes: never published
 /state/
+/vault/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm

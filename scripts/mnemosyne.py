@@ -3,7 +3,7 @@
 Mnemosyne Core Engine — Deterministic CLI-First FSRS-4.5 & Zettelkasten Study Engine.
 
 Implements RFC-MNEMOSYNE-CORE-001 (v1.1.0) and PRD-MNEMOSYNE-CORE-001 (v1.1.0).
-Air-gapped Python 3.10+ standard-library-only engine structured into 8 strict LLD layers:
+Python 3.10+ standard-library-only engine, offline unless a database is configured, structured into 8 strict LLD layers:
   Section 0 — Domain Exceptions & Value Objects
   Section 1 — VaultGate (Security, Sanctuary & Path Boundary)
   Section 2 — LockMgr & StateStore (POSIX PID Mutex, Atomic I/O & OCC)
@@ -79,6 +79,9 @@ ALLOWED_STDLIB_IMPORTS: Tuple[str, ...] = (
     "webbrowser",
 )
 
+# Shipped next to this file, and loaded only when a database is configured
+LOCAL_MODULES: Tuple[str, ...] = ("mnemosyne_storage",)
+
 FORBIDDEN_AST_CALLS: Tuple[str, ...] = (
     "eval",
     "exec",
@@ -136,6 +139,10 @@ class SanctuaryViolationError(MnemosyneError):
     """Exit code 2: Sanctuary violation (05 - Fleeting, .git, .obsidian, traversal, allowlist)."""
 
     exit_code = ExitCode.SANCTUARY_VIOLATION
+
+
+class StorageError(MnemosyneError):
+    """The configured database cannot be reached or used (Exit Code 1)."""
 
 
 class ConcurrencyOrCorruptionError(MnemosyneError):
@@ -497,10 +504,60 @@ REQUIRED_CSP_DIRECTIVES: Tuple[str, ...] = (
 )
 
 
+class Settings:
+    """
+    Where this installation keeps things. A command-line flag wins over an environment variable,
+    which wins over the config file (`mnemosyne.py config`). Nothing is assumed about the machine.
+    """
+
+    KEYS: Dict[str, str] = {
+        "vault": "MNEMOSYNE_VAULT_PATH",
+        "database": "MNEMOSYNE_DATABASE_URL",
+        "workspace": "MNEMOSYNE_WORKSPACE",
+    }
+
+    @staticmethod
+    def path() -> Path:
+        explicit = os.environ.get("MNEMOSYNE_CONFIG")
+        if explicit:
+            return Path(explicit).expanduser()
+        base = os.environ.get("XDG_CONFIG_HOME") or "~/.config"
+        return Path(base).expanduser() / "mnemosyne" / "config.json"
+
+    @classmethod
+    def read_file(cls) -> Dict[str, str]:
+        try:
+            data = json.loads(cls.path().read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError) as exc:
+            raise ValidationError(f"Cannot read the config file {str(cls.path())!r}: {exc}") from exc
+        if not isinstance(data, dict):
+            raise ValidationError(f"The config file {str(cls.path())!r} must hold a JSON object.")
+        return {k: v for k, v in data.items() if k in cls.KEYS and isinstance(v, str) and v.strip()}
+
+    @classmethod
+    def write_file(cls, values: Dict[str, str]) -> None:
+        target = cls.path()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        # mkstemp creates the file readable by its owner only: a database URL can hold a password
+        fd, tmp_path = tempfile.mkstemp(dir=str(target.parent), prefix=".mnemosyne_tmp_")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(json.dumps(values, indent=2, ensure_ascii=False) + "\n")
+        os.replace(tmp_path, str(target))
+
+    @classmethod
+    def lookup(cls, key: str) -> Tuple[Optional[str], Optional[str]]:
+        """(value, where it came from)"""
+        env = os.environ.get(cls.KEYS[key], "").strip()
+        if env:
+            return env, "environment"
+        value = cls.read_file().get(key)
+        return (value, "config file") if value else (None, None)
+
+
 class VaultGate:
     """Single security boundary enforcing Sanctuary exclusions (Exit Code 2) and path containment."""
-
-    DEFAULT_HOST_VAULT = Path("/home/ozymandias/GoogleDrive/Obsidian/Vault")
 
     def __init__(
         self,
@@ -509,53 +566,37 @@ class VaultGate:
         repo_root: Optional[Path] = None,
     ) -> None:
         self.repo_root = (repo_root or Path(__file__).resolve().parent.parent).resolve()
-        self.vault_root, self.is_canonical_vault = self._resolve_vault(vault_override)
-        self.state_dir, self.mirror_state_dir = self._resolve_state_dirs(state_override)
+        self.vault_root = self._resolve_vault(vault_override)
+        self.state_dir = self._resolve_state_dir(state_override)
 
-    def _resolve_vault(self, vault_override: Optional[Union[str, Path]]) -> Tuple[Path, bool]:
-        raw_override = vault_override or os.environ.get("MNEMOSYNE_VAULT_PATH")
-        if raw_override:
-            p = Path(str(raw_override)).expanduser()
-            self._check_parts_for_sanctuary(p)
-            resolved = p.resolve(strict=False)
-            self._check_parts_for_sanctuary(resolved)
-            if (resolved / "Vault" / "00 - Maps of Content").is_dir():
-                resolved = (resolved / "Vault").resolve(strict=False)
-            is_canon = resolved == self.DEFAULT_HOST_VAULT.resolve(strict=False) or (
-                resolved == (self.repo_root / "vault" / "Vault").resolve(strict=False)
+    def _resolve_vault(self, vault_override: Optional[Union[str, Path]]) -> Path:
+        raw = str(vault_override) if vault_override else Settings.lookup("vault")[0]
+        if raw is None:
+            # A vault kept next to the engine
+            for beside in (self.repo_root / "vault" / "Vault", self.repo_root / "vault"):
+                if (beside / "00 - Maps of Content").is_dir():
+                    return beside.resolve(strict=False)
+            raise ValidationError(
+                "No vault is configured. Choose the folder that holds (or will hold) your notes with "
+                "`mnemosyne.py config set vault /path/to/folder`, set MNEMOSYNE_VAULT_PATH, or pass --vault."
             )
-            return resolved, is_canon
+        p = Path(raw).expanduser()
+        self._check_parts_for_sanctuary(p)
+        resolved = p.resolve(strict=False)
+        self._check_parts_for_sanctuary(resolved)
+        if (resolved / "Vault" / "00 - Maps of Content").is_dir():
+            resolved = (resolved / "Vault").resolve(strict=False)
+        return resolved
 
-        # Priority 2: /home/ozymandias/GoogleDrive/Obsidian/Vault
-        host_vault = self.DEFAULT_HOST_VAULT
-        if (host_vault / "Vault" / "00 - Maps of Content").is_dir():
-            return (host_vault / "Vault").resolve(strict=False), True
-        if host_vault.is_dir():
-            return host_vault.resolve(strict=False), True
-
-        # Priority 3: <repo>/vault/Vault
-        sub_vault = self.repo_root / "vault" / "Vault"
-        if sub_vault.is_dir():
-            return sub_vault.resolve(strict=False), True
-
-        return (self.repo_root / "vault" / "Vault").resolve(strict=False), False
-
-    def _resolve_state_dirs(
-        self, state_override: Optional[Union[str, Path]]
-    ) -> Tuple[Path, Optional[Path]]:
+    def _resolve_state_dir(self, state_override: Optional[Union[str, Path]]) -> Path:
         raw_state = state_override or os.environ.get("MNEMOSYNE_STATE_DIR")
-        if raw_state:
-            sp = Path(str(raw_state)).expanduser()
-            self._check_parts_for_sanctuary(sp)
-            resolved_sp = sp.resolve(strict=False)
-            self._check_parts_for_sanctuary(resolved_sp)
-            return resolved_sp, None
-
-        canon_state = self.vault_root / "99 - Meta" / "mnemosyne-state"
-        mirror_dir: Optional[Path] = None
-        if self.is_canonical_vault:
-            mirror_dir = (self.repo_root / "state").resolve(strict=False)
-        return canon_state, mirror_dir
+        if not raw_state:
+            return self.vault_root / "99 - Meta" / "mnemosyne-state"
+        sp = Path(str(raw_state)).expanduser()
+        self._check_parts_for_sanctuary(sp)
+        resolved_sp = sp.resolve(strict=False)
+        self._check_parts_for_sanctuary(resolved_sp)
+        return resolved_sp
 
     @staticmethod
     def _normalize_part(part: str) -> str:
@@ -663,9 +704,6 @@ class VaultGate:
             return resolved
 
         if self._is_subpath(resolved, self.state_dir):
-            return resolved
-
-        if self.mirror_state_dir and self._is_subpath(resolved, self.mirror_state_dir):
             return resolved
 
         if allow_external_io:
@@ -801,7 +839,7 @@ DEFAULT_LEARNER_MODEL: Dict[str, Any] = {
         "decay_notice": "on",
         "relearning": "on",
     },
-    "interests": ["distributed systems", "category theory", "systems engineering"],
+    "interests": [],
     "goals": [],
 }
 
@@ -928,20 +966,139 @@ class LockMgr:
         self.release()
 
 
-class StateStore:
+class FileLedger:
     """
-    Crash-safe atomic I/O (.mnemosyne_tmp_* + fsync + os.replace), passive mirror sync,
-    JSON corruption quarantine, and OCC conflict snapshotting.
+    The default ledger: plain JSON and JSONL files in one folder. mnemosyne_storage.SqlLedger
+    offers the same methods on a database.
     """
 
-    def __init__(self, gate: VaultGate, lock_timeout_s: float = LOCK_TIMEOUT_S) -> None:
-        self.gate = gate
-        self.state_dir = gate.state_dir
-        self.mirror_dir = gate.mirror_state_dir
-        self.lock_timeout_s = lock_timeout_s
+    backend = "files"
+
+    def __init__(self, store: "StateStore") -> None:
+        self.store = store
+        self.root = store.gate.state_dir
+
+    def describe(self) -> Dict[str, Any]:
+        return {"backend": self.backend, "location": str(self.root), "workspace": None}
 
     def lock(self) -> LockMgr:
-        return LockMgr(self.state_dir / ".mnemosyne.lock", timeout_s=self.lock_timeout_s)
+        return LockMgr(self.root / ".mnemosyne.lock", timeout_s=self.store.lock_timeout_s)
+
+    def _path(self, name: str) -> Path:
+        return self.store.gate.validate_path(self.root.joinpath(*name.split("/")), mode="r")
+
+    def prepare(self) -> None:
+        for subdir in ("topics", "receipts"):
+            (self.root / subdir).mkdir(parents=True, exist_ok=True)
+        if not self.has("stash.jsonl"):
+            self.write_log("stash.jsonl", [])
+
+    def names(self) -> List[str]:
+        found = [n for n in ("learner-model.json", "misconceptions.json", "experiments.json", "stash.jsonl") if self.has(n)]
+        for folder, suffix in (("topics", ".json"), ("receipts", ".jsonl")):
+            base = self.root / folder
+            if base.is_dir():
+                found += [
+                    f"{folder}/{p.name}" for p in base.iterdir()
+                    if p.is_file() and p.name.endswith(suffix) and _SLUG_RE.match(p.name[: -len(suffix)])
+                ]
+        return sorted(found)
+
+    def has(self, name: str) -> bool:
+        return self._path(name).exists()
+
+    def read_doc(self, name: str, *, quarantine: bool = True) -> Any:
+        target = self._path(name)
+        try:
+            return json.loads(target.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return None
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            if quarantine:
+                self.quarantine_corrupt(target)
+            return None
+
+    def write_doc(self, name: str, obj: Any) -> None:
+        self.store.atomic_write_text(self._path(name), json.dumps(obj, indent=2, ensure_ascii=False) + "\n")
+
+    def read_log(self, name: str, *, strict: bool = False) -> List[Dict[str, Any]]:
+        try:
+            lines = self._path(name).read_text(encoding="utf-8").splitlines()
+        except FileNotFoundError:
+            return []
+        rows: List[Dict[str, Any]] = []
+        for number, line in enumerate(lines, start=1):
+            if not line.strip():
+                continue
+            try:
+                item = json.loads(line)
+            except json.JSONDecodeError:
+                item = None
+            if isinstance(item, dict):
+                rows.append(item)
+            elif strict:
+                raise ConcurrencyOrCorruptionError(f"Line {number} of {name} is not a JSON object.")
+        return rows
+
+    def write_log(self, name: str, rows: Iterable[Dict[str, Any]]) -> None:
+        text = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows)
+        self.store.atomic_write_text(self._path(name), text)
+
+    def append_log(self, name: str, row: Dict[str, Any]) -> None:
+        self.write_log(name, self.read_log(name) + [row])
+
+    @staticmethod
+    def quarantine_corrupt(file_path: Path) -> Optional[Path]:
+        if not file_path.exists():
+            return None
+        q_path = file_path.with_name(f"{file_path.name}.corrupt.{current_date().isoformat()}")
+        try:
+            os.replace(str(file_path), str(q_path))
+            return q_path
+        except OSError:
+            return None
+
+
+class StateStore:
+    """
+    The engine's only door to its data. Notes and attachments are files in the vault, written
+    crash-safely (.mnemosyne_tmp_* + fsync + os.replace). The ledger is a FileLedger, or a
+    database ledger when a database URL is given.
+    """
+
+    def __init__(
+        self,
+        gate: VaultGate,
+        lock_timeout_s: float = LOCK_TIMEOUT_S,
+        database_url: Optional[str] = None,
+        workspace: str = "default",
+    ) -> None:
+        self.gate = gate
+        self.state_dir = gate.state_dir
+        self.lock_timeout_s = lock_timeout_s
+        if database_url:
+            import mnemosyne_storage
+
+            if not _SLUG_RE.match(workspace):
+                raise ValidationError(f"Invalid workspace name {workspace!r}.")
+            if database_url.lower().startswith("sqlite:"):
+                try:
+                    db_file = mnemosyne_storage.SqliteLedger.file_path(database_url)
+                except ValueError as exc:
+                    raise ValidationError(f"Invalid database URL: {exc}.") from exc
+                gate.validate_path(db_file, mode="w", allow_external_io=True)
+            self.ledger: Any = mnemosyne_storage.open_ledger(
+                database_url,
+                workspace,
+                error=StorageError,
+                busy_error=ConcurrencyOrCorruptionError,
+                lock_timeout_s=lock_timeout_s,
+            )
+        else:
+            self.ledger = FileLedger(self)
+
+    def lock(self) -> Any:
+        return self.ledger.lock()
 
     @staticmethod
     def _fsync_dir(dir_path: Path) -> None:
@@ -1022,110 +1179,27 @@ class StateStore:
             raise
         return resolved
 
-    def _mirror_if_needed(self, rel_parts: Sequence[str], content: str) -> None:
-        if self.mirror_dir is None:
-            return
-        try:
-            mirror_target = self.mirror_dir.joinpath(*rel_parts)
-            if mirror_target.resolve(strict=False) == self.state_dir.joinpath(*rel_parts).resolve(strict=False):
-                return
-            self.atomic_write_text(mirror_target, content)
-        except OSError:
-            pass
+    def exists(self, *rel_parts: str) -> bool:
+        return self.ledger.has("/".join(rel_parts))
 
-    def state_path(self, *parts: str) -> Path:
-        return self.state_dir.joinpath(*parts)
+    def read_json(self, *rel_parts: str, default: Any = None, quarantine: bool = True) -> Any:
+        data = self.ledger.read_doc("/".join(rel_parts), quarantine=quarantine)
+        return default if data is None else data
 
-    def quarantine_corrupt(self, file_path: Path) -> Optional[Path]:
-        if not file_path.exists():
-            return None
-        q_path = file_path.with_name(f"{file_path.name}.corrupt.{current_date().isoformat()}")
-        try:
-            os.replace(str(file_path), str(q_path))
-            return q_path
-        except OSError:
-            return None
-
-    def read_json(
-        self,
-        *rel_parts: str,
-        default: Any = None,
-        quarantine: bool = True,
-    ) -> Any:
-        target = self.gate.validate_path(self.state_path(*rel_parts), mode="r")
-        if not target.exists():
-            # Fallback to passive mirror if canonical does not exist yet
-            if self.mirror_dir is not None:
-                m_target = self.mirror_dir.joinpath(*rel_parts)
-                if m_target.exists():
-                    target = m_target
-                else:
-                    return default
-            else:
-                return default
-        try:
-            raw = target.read_text(encoding="utf-8")
-            return json.loads(raw)
-        except (json.JSONDecodeError, UnicodeDecodeError):
-            if quarantine:
-                self.quarantine_corrupt(target)
-            return default
-        except FileNotFoundError:
-            return default
-
-    def write_json(self, obj: Any, *rel_parts: str) -> Path:
-        text = json.dumps(obj, indent=2, ensure_ascii=False) + "\n"
-        target = self.state_path(*rel_parts)
-        written = self.atomic_write_text(target, text)
-        self._mirror_if_needed(rel_parts, text)
-        return written
+    def write_json(self, obj: Any, *rel_parts: str) -> None:
+        self.ledger.write_doc("/".join(rel_parts), obj)
 
     def read_jsonl(self, *rel_parts: str) -> List[Dict[str, Any]]:
-        target = self.gate.validate_path(self.state_path(*rel_parts), mode="r")
-        if not target.exists():
-            if self.mirror_dir is not None:
-                m_target = self.mirror_dir.joinpath(*rel_parts)
-                if m_target.exists():
-                    target = m_target
-                else:
-                    return []
-            else:
-                return []
-        rows: List[Dict[str, Any]] = []
-        try:
-            for line in target.read_text(encoding="utf-8").splitlines():
-                s = line.strip()
-                if not s:
-                    continue
-                try:
-                    item = json.loads(s)
-                    if isinstance(item, dict):
-                        rows.append(item)
-                except json.JSONDecodeError:
-                    continue
-        except FileNotFoundError:
-            return []
-        return rows
+        return self.ledger.read_log("/".join(rel_parts))
 
-    def write_jsonl(self, rows: Iterable[Dict[str, Any]], *rel_parts: str) -> Path:
-        lines = [json.dumps(r, ensure_ascii=False) for r in rows]
-        text = ("\n".join(lines) + "\n") if lines else ""
-        target = self.state_path(*rel_parts)
-        written = self.atomic_write_text(target, text)
-        self._mirror_if_needed(rel_parts, text)
-        return written
+    def write_jsonl(self, rows: Iterable[Dict[str, Any]], *rel_parts: str) -> None:
+        self.ledger.write_log("/".join(rel_parts), rows)
 
-    def append_jsonl(self, row: Dict[str, Any], *rel_parts: str) -> Path:
-        existing = self.read_jsonl(*rel_parts)
-        existing.append(row)
-        return self.write_jsonl(existing, *rel_parts)
+    def append_jsonl(self, row: Dict[str, Any], *rel_parts: str) -> None:
+        self.ledger.append_log("/".join(rel_parts), row)
 
     def ensure_initialized(self) -> Dict[str, Any]:
         with self.lock():
-            for subdir in ("topics", "receipts", "conflicts"):
-                self.state_path(subdir).mkdir(parents=True, exist_ok=True)
-                if self.mirror_dir is not None:
-                    (self.mirror_dir / subdir).mkdir(parents=True, exist_ok=True)
             for vault_subdir in (
                 "00 - Maps of Content",
                 "02 - Areas",
@@ -1135,14 +1209,12 @@ class StateStore:
                 "99 - Meta/mnemosyne-state",
             ):
                 (self.gate.vault_root / vault_subdir).mkdir(parents=True, exist_ok=True)
+            self.ledger.prepare()
 
             model = self.load_learner_model(persist=True)
-            if not self.state_path("stash.jsonl").exists():
-                self.write_jsonl([], "stash.jsonl")
-            if self.read_json("misconceptions.json", quarantine=False) is None:
-                self.write_json([], "misconceptions.json")
-            if self.read_json("experiments.json", quarantine=False) is None:
-                self.write_json([], "experiments.json")
+            for name in ("misconceptions.json", "experiments.json"):
+                if self.read_json(name, quarantine=False) is None:
+                    self.write_json([], name)
             return model
 
     def load_learner_model(self, persist: bool = False) -> Dict[str, Any]:
@@ -1157,32 +1229,25 @@ class StateStore:
                     model[k] = v
             if not model.get("created"):
                 model["created"] = current_date().isoformat()
-        if persist or raw is None:
+        if raw is None or (persist and raw != model):
             with self.lock():
                 self.write_json(model, "learner-model.json")
         return model
 
     def list_topic_slugs(self) -> List[str]:
-        t_dir = self.state_path("topics")
-        slugs: Set[str] = set()
-        if t_dir.is_dir():
-            for p in t_dir.iterdir():
-                if p.is_file() and p.name.endswith(".json") and not p.name.startswith("."):
-                    stem = p.name[:-5]
-                    if _SLUG_RE.match(stem):
-                        slugs.add(stem)
-        if self.mirror_dir is not None and (self.mirror_dir / "topics").is_dir():
-            for p in (self.mirror_dir / "topics").iterdir():
-                if p.is_file() and p.name.endswith(".json") and not p.name.startswith("."):
-                    stem = p.name[:-5]
-                    if _SLUG_RE.match(stem):
-                        slugs.add(stem)
-        return sorted(slugs)
+        return self._slugs("topics/", ".json")
+
+    def list_receipt_slugs(self) -> List[str]:
+        return self._slugs("receipts/", ".jsonl")
+
+    def _slugs(self, prefix: str, suffix: str) -> List[str]:
+        return sorted(
+            n[len(prefix): -len(suffix)] for n in self.ledger.names() if n.startswith(prefix) and n.endswith(suffix)
+        )
 
     def load_topic(self, slug: str) -> Dict[str, Any]:
         self.gate.validate_slug(slug, "topic")
-        t_path = self.state_path("topics", f"{slug}.json")
-        existed = t_path.exists()
+        existed = self.exists("topics", f"{slug}.json")
         data = self.read_json("topics", f"{slug}.json")
         if data is None:
             if existed:
@@ -1194,18 +1259,17 @@ class StateStore:
             raise ConcurrencyOrCorruptionError(f"Topic {slug!r} has non-object root structure.")
         return DAGEngine.normalize_topic_shape(data, default_slug=slug)
 
-    def save_topic(self, topic_data: Dict[str, Any]) -> Path:
+    def save_topic(self, topic_data: Dict[str, Any]) -> None:
         slug = self.gate.validate_slug(topic_data.get("slug") or topic_data.get("topic"), "topic")
         topic_data["slug"] = slug
         topic_data["updated"] = current_date().isoformat()
-        return self.write_json(topic_data, "topics", f"{slug}.json")
+        self.write_json(topic_data, "topics", f"{slug}.json")
 
     def snapshot_conflict(self, slug: str, node_id: str, existing_content: str) -> str:
         ts_compact = current_iso_timestamp().replace("-", "").replace(":", "")
         fname = f"{slug}--{node_id}--{ts_compact}.md"
-        rel = ("conflicts", fname)
-        self.atomic_write_text(self.state_path(*rel), existing_content)
-        self._mirror_if_needed(rel, existing_content)
+        # A copy of a note, so it stays a file beside the notes whatever holds the ledger
+        self.atomic_write_text(self.state_dir / "conflicts" / fname, existing_content)
         return f"99 - Meta/mnemosyne-state/conflicts/{fname}"
 
 
@@ -4679,15 +4743,7 @@ def _read_payload_input(
 
 
 def _collect_all_receipts(store: StateStore, topic_filter: Optional[str] = None) -> List[Dict[str, Any]]:
-    slugs = [topic_filter] if topic_filter else store.list_topic_slugs()
-    # Also scan receipts dir directly
-    r_dir = store.state_path("receipts")
-    if not topic_filter and r_dir.is_dir():
-        for f in sorted(r_dir.iterdir()):
-            if f.is_file() and f.name.endswith(".jsonl"):
-                s = f.name[:-6]
-                if _SLUG_RE.match(s) and s not in slugs:
-                    slugs.append(s)
+    slugs = [topic_filter] if topic_filter else sorted({*store.list_topic_slugs(), *store.list_receipt_slugs()})
     out: List[Dict[str, Any]] = []
     for s in slugs:
         out.extend(store.read_jsonl("receipts", f"{s}.jsonl"))
@@ -4698,13 +4754,133 @@ def _collect_all_receipts(store: StateStore, topic_filter: Optional[str] = None)
 # Subcommand Handlers
 # ------------------------------------------------------------------------------
 
+def _safe_url(url: str) -> str:
+    import mnemosyne_storage
+
+    return mnemosyne_storage.redact_url(url)
+
+
+def open_store(args: argparse.Namespace) -> StateStore:
+    """
+    The store the flags, environment and config file point at. --vault or --state-dir without
+    --database means that folder's own files, so a sandbox can never write to a configured database.
+    """
+    gate = VaultGate(vault_override=args.vault, state_override=args.state_dir)
+    url = args.database
+    if not url and not args.vault and not args.state_dir:
+        url, source = Settings.lookup("database")
+        if source == "config file" and os.environ.get("MNEMOSYNE_STATE_DIR"):
+            url = None
+    if url == "files":
+        url = None
+    return StateStore(gate, database_url=url, workspace=args.workspace or Settings.lookup("workspace")[0] or "default")
+
+
+def cmd_config(args: argparse.Namespace) -> Dict[str, Any]:
+    """Show or change the config file. Runs before anything is opened, so a wrong value can be fixed."""
+    values = Settings.read_file()
+    next_step: Optional[str] = None
+    if args.action in ("set", "unset"):
+        if args.key not in Settings.KEYS:
+            raise ValidationError(f"Choose a setting: {', '.join(Settings.KEYS)}.")
+        if args.action == "unset":
+            values.pop(args.key, None)
+        else:
+            value = (args.value or "").strip()
+            if not value:
+                raise ValidationError(f"config set {args.key} needs a value.")
+            if args.key == "vault":
+                folder = Path(value).expanduser().resolve(strict=False)
+                if not folder.is_dir():
+                    raise ValidationError(f"{str(folder)!r} is not a folder. Create it first, then set it as the vault.")
+                value = str(folder)
+            elif args.key == "workspace" and not _SLUG_RE.match(value):
+                raise ValidationError(f"Invalid workspace name {value!r}.")
+            elif args.key == "database":
+                # Connect before saving, so a typo is reported here and not in the next study session
+                with tempfile.TemporaryDirectory(prefix="mnemosyne_boot_") as boot_tmp:
+                    new = StateStore(
+                        VaultGate(vault_override=boot_tmp),
+                        database_url=value,
+                        workspace=args.workspace or Settings.lookup("workspace")[0] or "default",
+                    )
+                    if not new.list_topic_slugs():
+                        next_step = (
+                            "This database holds no topics yet. To bring your current ones along, run "
+                            "`mnemosyne.py storage copy --from files`."
+                        )
+                    new.ledger.close()
+            values[args.key] = value
+        Settings.write_file(values)
+    report: Dict[str, Any] = {"ok": True, "config_file": str(Settings.path()), "settings": {}}
+    for key in Settings.KEYS:
+        value, source = Settings.lookup(key)
+        report["settings"][key] = {"value": _safe_url(value) if value and key == "database" else value, "from": source}
+    if next_step:
+        report["next_step"] = next_step
+    return report
+
+
+def cmd_storage(store: StateStore, args: argparse.Namespace) -> Dict[str, Any]:
+    def ledger_at(place: str) -> Any:
+        """A database URL, a ledger folder, or 'files' for the vault's own ledger folder."""
+        if "://" in place or place.lower().startswith("sqlite:"):
+            workspace = args.workspace or Settings.lookup("workspace")[0] or "default"
+            return StateStore(store.gate, database_url=place, workspace=workspace).ledger
+        folder = store.gate.vault_root / "99 - Meta" / "mnemosyne-state" if place == "files" else Path(place)
+        return StateStore(VaultGate(vault_override=store.gate.vault_root, state_override=folder)).ledger
+
+    def content(ledger: Any) -> Dict[str, Any]:
+        found: Dict[str, Any] = {}
+        for name in ledger.names():
+            if name.endswith(".jsonl"):
+                found[name] = ledger.read_log(name, strict=True)
+            else:
+                found[name] = ledger.read_doc(name, quarantine=False)
+                if found[name] is None:
+                    raise ConcurrencyOrCorruptionError(f"{name} in {ledger.describe()['location']} is not valid JSON.")
+        return found
+
+    def summary(items: Dict[str, Any]) -> Dict[str, int]:
+        return {
+            "topics": sum(1 for n in items if n.startswith("topics/")),
+            "receipts": sum(len(v) for n, v in items.items() if n.startswith("receipts/")),
+            "waiting_to_be_graded": len(items.get("stash.jsonl") or []),
+        }
+
+    if args.action == "status":
+        with store.lock():
+            return {"ok": True, "storage": store.ledger.describe(), "holds": summary(content(store.ledger))}
+
+    source = ledger_at(args.source) if args.source else store.ledger
+    target = ledger_at(args.target) if args.target else store.ledger
+    if source.describe() == target.describe():
+        raise ValidationError("Source and target are the same ledger. Name the other one with --from or --to.")
+    with source.lock():
+        items = content(source)
+        if not any(summary(items).values()):
+            raise ValidationError(f"Nothing to copy: {source.describe()['location']} holds no topics, answers or receipts.")
+        with target.lock():
+            if any(summary(content(target)).values()):
+                raise ValidationError(
+                    f"{target.describe()['location']} already holds study data. Copying would mix two ledgers, so nothing was changed."
+                )
+            target.prepare()
+            for name, value in items.items():
+                (target.write_log if name.endswith(".jsonl") else target.write_doc)(name, value)
+            copied = content(target)
+            if any(copied.get(name) != value for name, value in items.items() if value):
+                raise StorageError("The copy does not match the source.")
+    return {"ok": True, "from": source.describe(), "to": target.describe(), "copied": summary(items), "source_unchanged": True}
+
+
 def cmd_init(store: StateStore, _args: argparse.Namespace) -> Dict[str, Any]:
     model = store.ensure_initialized()
     return {
         "ok": True,
         "vault_root": str(store.gate.vault_root),
         "state_dir": str(store.state_dir),
-        "mirror_state_dir": str(store.mirror_dir) if store.mirror_dir else None,
+        "storage": store.ledger.describe(),
         "engine_version": ENGINE_VERSION,
         "schema": model.get("schema", SCHEMA_VERSION),
     }
@@ -4729,8 +4905,7 @@ def cmd_validate_dag(store: StateStore, args: argparse.Namespace) -> Dict[str, A
     if not dry_run:
         with store.lock():
             store.ensure_initialized()
-            existing_path = store.state_path("topics", f"{slug}.json")
-            if existing_path.exists():
+            if store.exists("topics", f"{slug}.json"):
                 existing = store.load_topic(slug)
                 old_by_id = {nd["id"]: nd for nd in existing.get("nodes", [])}
                 new_ids = {nd["id"] for nd in validated["nodes"]}
@@ -4837,12 +5012,15 @@ def cmd_status(store: StateStore, args: argparse.Namespace) -> Dict[str, Any]:
         "today": today_str,
         "vault_root": str(store.gate.vault_root),
         "state_dir": str(store.state_dir),
+        "storage": store.ledger.describe(),
         "totals": totals,
         "stash_pending": len(stash_items),
         "inbox_count": inbox_count,
         "anki_synced_nodes": anki_synced_nodes,
         "memory": model.get("memory"),
         "topics": topics_summary,
+        # The whole topic on request: with a database there is no topic file for a skill to open
+        **({"topic": store.load_topic(topic_filter)} if topic_filter else {}),
     }
 
 
@@ -5085,7 +5263,7 @@ def cmd_stash(store: StateStore, args: argparse.Namespace) -> Any:
                 t_slug = VaultGate.validate_slug(raw_item.get("topic"), "topic")
                 n_id = VaultGate.validate_slug(raw_item.get("node"), "node")
                 node_obj: Optional[Dict[str, Any]] = None
-                if store.state_path("topics", f"{t_slug}.json").exists():
+                if store.exists("topics", f"{t_slug}.json"):
                     t_data = store.load_topic(t_slug)
                     node_obj = next((n for n in t_data.get("nodes", []) if n.get("id") == n_id), None)
                 rec = StashEngine.create_record(raw_item, node_lookup=node_obj)
@@ -5785,7 +5963,7 @@ def cmd_canvas(store: StateStore, args: argparse.Namespace) -> Dict[str, Any]:
 
         if topic_slug:
             t_slug = VaultGate.validate_slug(topic_slug, "topic")
-            if not store.state_path("topics", f"{t_slug}.json").exists():
+            if not store.exists("topics", f"{t_slug}.json"):
                 raise ValidationError(f"Topic {t_slug!r} not found.")
             t_data = store.load_topic(t_slug)
             p = MDCompiler.compile_topic_canvas(store, t_data, dest_folder=dest_folder)
@@ -8051,7 +8229,7 @@ class MnemosyneStudyDockHandler(http.server.BaseHTTPRequestHandler):
                     self._send_json({"error": "Title is required"}, 400)
                     return
                 try:
-                    if self.store.state_path("topics", f"{slug}.json").exists():
+                    if self.store.exists("topics", f"{slug}.json"):
                         self._send_json({"error": f"Topic '{slug}' already exists"}, 409)
                         return
                     new_topic = {
@@ -8352,7 +8530,7 @@ def cmd_decay(store: StateStore, args: argparse.Namespace) -> Dict[str, Any]:
 # COMPREHENSIVE SELFTEST SUITE (>= 350 DETERMINISTIC ASSERTIONS IN < 5s)
 # ==============================================================================
 
-def cmd_selftest(_store: StateStore, _args: argparse.Namespace) -> Dict[str, Any]:
+def cmd_selftest(_store: StateStore, args: argparse.Namespace) -> Dict[str, Any]:
     """
     NFR-08: Executes >= 350 deterministic assertions in < 5 seconds inside isolated
     TemporaryDirectory fixtures. NEVER creates or modifies files in the real Vault.
@@ -8401,7 +8579,7 @@ def cmd_selftest(_store: StateStore, _args: argparse.Namespace) -> Dict[str, Any
                 root_mod = alias.name.split(".")[0]
                 imported_modules.add(root_mod)
                 check(
-                    root_mod in ALLOWED_STDLIB_IMPORTS,
+                    root_mod in ALLOWED_STDLIB_IMPORTS + LOCAL_MODULES,
                     f"Import {root_mod!r} is in ALLOWED_STDLIB_IMPORTS",
                     "airgap",
                 )
@@ -8428,6 +8606,15 @@ def cmd_selftest(_store: StateStore, _args: argparse.Namespace) -> Dict[str, Any
                     "airgap",
                 )
 
+    # The database module may use sqlite3, and psycopg only at the moment PostgreSQL is opened
+    storage_tree = ast.parse((src_path.parent / "mnemosyne_storage.py").read_text(encoding="utf-8"))
+    for node in ast.walk(storage_tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            names = [node.module or ""] if isinstance(node, ast.ImportFrom) else [alias.name for alias in node.names]
+            allowed = ALLOWED_STDLIB_IMPORTS + ("sqlite3",) + (() if node in storage_tree.body else ("psycopg",))
+            for name in names:
+                check(name.split(".")[0] in allowed, f"mnemosyne_storage import {name!r} is allowed", "airgap")
+
     for forbidden_mod in ("subprocess", "socket", "requests", "sympy", "numpy", "sqlite3"):
         check(forbidden_mod not in imported_modules, f"Forbidden module {forbidden_mod} not imported", "airgap")
 
@@ -8438,6 +8625,7 @@ def cmd_selftest(_store: StateStore, _args: argparse.Namespace) -> Dict[str, Any
     os.environ["MNEMOSYNE_TODAY"] = "2026-10-18"
     old_anki_auto = os.environ.get("MNEMOSYNE_ANKI_AUTO")
     os.environ["MNEMOSYNE_ANKI_AUTO"] = "0"  # never touch a live Anki during selftest
+    db_ledger: Any = None  # set while testing against --database; its speed is not ours to gate
     try:
         with tempfile.TemporaryDirectory(prefix="mnemosyne_selftest_") as tmp_root_str:
             tmp_root = Path(tmp_root_str).resolve()
@@ -8461,7 +8649,7 @@ def cmd_selftest(_store: StateStore, _args: argparse.Namespace) -> Dict[str, Any
 
             check(gate.vault_root == test_vault, "VaultGate resolves isolated test_vault", "vaultgate")
             check(gate.state_dir == test_state, "VaultGate resolves isolated test_state", "vaultgate")
-            check(gate.mirror_state_dir is None, "Isolated test_vault disables real repo state mirror", "vaultgate")
+            check(not test_vault.is_relative_to(gate.repo_root), "The ledger never lives inside the engine's repository", "vaultgate")
 
             # ------------------------------------------------------------------
             # 2. VaultGate Sanctuary & Traversal Guards (Exit Code 2)
@@ -8630,6 +8818,44 @@ def cmd_selftest(_store: StateStore, _args: argparse.Namespace) -> Dict[str, Any
                 "Corrupt file quarantined with .corrupt.<date> suffix",
                 "lock_io",
             )
+
+            # ------------------------------------------------------------------
+            # 3b. Settings and storage
+            # ------------------------------------------------------------------
+            def flags(**given: Any) -> argparse.Namespace:
+                return argparse.Namespace(**{"vault": None, "state_dir": None, "database": None, "workspace": None, **given})
+
+            setting_vars = ("MNEMOSYNE_CONFIG", "MNEMOSYNE_STATE_DIR", *Settings.KEYS.values())
+            saved_env = {k: os.environ.pop(k, None) for k in setting_vars}
+            try:
+                os.environ["MNEMOSYNE_CONFIG"] = str(tmp_root / "conf" / "config.json")
+                bare_root = tmp_root / "engine-only"
+                check_raises(lambda: VaultGate(repo_root=bare_root), ValidationError, 1, "No configured vault is an error, not a guess", "storage")
+                own_vault = tmp_root / "Own Vault"
+                own_vault.mkdir()
+                db_url = f"sqlite://{tmp_root}/study.db"
+                cmd_config(flags(action="set", key="vault", value=str(own_vault)))
+                db_set = cmd_config(flags(action="set", key="database", value=db_url))
+                check("storage copy" in db_set.get("next_step", ""), "Choosing an empty database points at storage copy", "storage")
+                check(Settings.path().stat().st_mode & 0o077 == 0, "The config file is private to its owner", "storage")
+                check(open_store(flags()).ledger.backend == "sqlite" and open_store(flags()).gate.vault_root == own_vault, "Config file selects vault and database", "storage")
+                check(open_store(flags(vault=str(test_vault))).ledger.backend == "files", "An explicit --vault never uses the configured database", "storage")
+                os.environ["MNEMOSYNE_VAULT_PATH"] = str(test_vault)
+                check(open_store(flags(database="files")).gate.vault_root == test_vault, "Environment wins over the config file", "storage")
+                check_raises(lambda: cmd_config(flags(action="set", key="vault", value=str(tmp_root / "typo"))), ValidationError, 1, "A vault folder that does not exist is refused", "storage")
+                check_raises(lambda: cmd_config(flags(action="set", key="database", value="oracle://x/y")), StorageError, 1, "An unsupported database is refused", "storage")
+                check(_safe_url("postgresql://me:hunter2@db.example:5432/study?password=hunter3") == "postgresql://me@db.example:5432/study", "Printed URLs carry no password", "storage")
+            finally:
+                for k, v in saved_env.items():
+                    os.environ.pop(k, None)
+                    if v is not None:
+                        os.environ[k] = v
+
+            # Sections 4 onwards run on the ledger being tested: files, or the database given with --database
+            if getattr(args, "database", None):
+                store = StateStore(gate, lock_timeout_s=5.0, database_url=args.database, workspace=f"selftest-{uuid.uuid4().hex}")
+                db_ledger = store.ledger
+                store.ensure_initialized()
 
             # ------------------------------------------------------------------
             # 4. DAGEngine: Kahn's Topo-Sort, Cycles, Schema & Frontier Probe
@@ -9686,6 +9912,48 @@ def cmd_selftest(_store: StateStore, _args: argparse.Namespace) -> Dict[str, Any
                 os.environ["MNEMOSYNE_TODAY"] = "2026-10-18"
 
             # ------------------------------------------------------------------
+            # 9c. The same ledger in a database
+            # ------------------------------------------------------------------
+            copy_url = f"sqlite://{tmp_root}/copy.db"
+            back_dir = tmp_root / "copied-back"
+            cmd_storage(store, flags(action="copy", source=None, target=copy_url))
+            check((tmp_root / "copy.db").stat().st_mode & 0o077 == 0, "A SQLite ledger is private to its owner", "storage")
+            check_raises(lambda: cmd_storage(store, flags(action="copy", source=None, target=copy_url)), ValidationError, 1, "Copying onto a ledger that holds data is refused", "storage")
+            in_db = StateStore(gate, lock_timeout_s=0.1, database_url=copy_url)
+            cmd_storage(in_db, flags(action="copy", source=None, target=str(back_dir)))
+            back = StateStore(VaultGate(vault_override=test_vault, state_override=back_dir))
+            for name in store.ledger.names():
+                read = "read_log" if name.endswith(".jsonl") else "read_doc"
+                original = getattr(store.ledger, read)(name)
+                check(getattr(in_db.ledger, read)(name) == original == getattr(back.ledger, read)(name), f"{name} survives the trip through a database", "storage")
+            for cmd_fn, cmd_args in ((cmd_status, flags(topic=None)), (cmd_next, flags(topic=None, frontier_of=None, due=False, interleave=True)), (cmd_retention, flags(topic=None))):
+                want, got = (dict(cmd_fn(st, cmd_args), storage=None, state_dir=None) for st in (store, in_db))
+                check(want == got, f"{cmd_fn.__name__} answers the same from a database", "storage")
+
+            check(cmd_status(in_db, flags(topic="mini"))["topic"] == store.load_topic("mini"), "status --topic returns the topic's nodes", "storage")
+
+            other = StateStore(gate, database_url=copy_url, workspace="someone-else")
+            check(other.list_topic_slugs() == [] and other.read_jsonl("stash.jsonl") == [], "Workspaces do not see each other", "storage")
+            before = in_db.read_jsonl("receipts", "mini.jsonl")
+            try:
+                with in_db.lock():
+                    in_db.append_jsonl({"sid": "half-done"}, "receipts", "mini.jsonl")
+                    in_db.write_json({"broken": True}, "topics", "mini.json")
+                    raise ValidationError("interrupted")
+            except ValidationError:
+                pass
+            check(in_db.read_jsonl("receipts", "mini.jsonl") == before and in_db.load_topic("mini")["title"] == "Mini", "An interrupted command leaves the database unchanged", "storage")
+            second = StateStore(gate, lock_timeout_s=0.1, database_url=copy_url)
+            with in_db.lock():
+                with in_db.lock():
+                    pass
+                check_raises(lambda: second.lock().__enter__(), ConcurrencyOrCorruptionError, 3, "A second process waits for the database lock, then gives up cleanly", "storage")
+            second.append_jsonl({"sid": "later"}, "stash.jsonl")
+            check(in_db.read_jsonl("stash.jsonl")[-1] == {"sid": "later"}, "The lock is released afterwards", "storage")
+            for st_open in (in_db, other, second):
+                st_open.ledger.close()
+
+            # ------------------------------------------------------------------
             # 10. Gold Calibration Set & Latency Gate (< 150ms per command)
             # ------------------------------------------------------------------
             gold_file = gate.repo_root / "gold" / "assessor-gold.jsonl"
@@ -9727,9 +9995,12 @@ def cmd_selftest(_store: StateStore, _args: argparse.Namespace) -> Dict[str, Any
             cmd_next(store, argparse.Namespace(topic="consensus-raft", frontier_of=None, due=False, interleave=True))
             cmd_sync_sr(store, argparse.Namespace(topic="consensus-raft"))
             op_ms = (time.monotonic() - t_op0) * 1000.0
-            check(op_ms < 150.0, f"Core CLI status+next+sync-sr latency {op_ms:.2f}ms < 150ms", "latency")
+            check(op_ms < 150.0 or db_ledger is not None, f"Core CLI status+next+sync-sr latency {op_ms:.2f}ms < 150ms", "latency")
 
     finally:
+        if db_ledger is not None:
+            db_ledger.erase_workspace()
+            db_ledger.close()
         if old_today is None:
             os.environ.pop("MNEMOSYNE_TODAY", None)
         else:
@@ -9740,7 +10011,7 @@ def cmd_selftest(_store: StateStore, _args: argparse.Namespace) -> Dict[str, Any
             os.environ["MNEMOSYNE_ANKI_AUTO"] = old_anki_auto
 
     elapsed_s = time.monotonic() - t_start
-    check(elapsed_s < 5.0, f"Entire selftest completed in {elapsed_s:.3f}s (< 5.0s gate)", "latency")
+    check(elapsed_s < 5.0 or db_ledger is not None, f"Entire selftest completed in {elapsed_s:.3f}s (< 5.0s gate)", "latency")
     check(assertions >= 350, f"Total assertions {assertions} >= 350 minimum gate", "core")
 
     return {
@@ -9763,8 +10034,21 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--vault", dest="vault", default=None, help="Override Obsidian Vault root path")
     parser.add_argument("--state-dir", dest="state_dir", default=None, help="Override state ledger directory")
+    parser.add_argument("--database", dest="database", default=None, help="Keep the ledger in this database: sqlite:///path or postgresql://host/db ('files' for none)")
+    parser.add_argument("--workspace", dest="workspace", default=None, help="Learner's workspace inside a database (default: default)")
 
     sub = parser.add_subparsers(dest="command", required=True)
+
+    # config / storage
+    p_cf = sub.add_parser("config", help="Show or change where notes and study data are kept")
+    p_cf.add_argument("action", nargs="?", default="show", choices=("show", "set", "unset"))
+    p_cf.add_argument("key", nargs="?", default=None, help="vault, database or workspace")
+    p_cf.add_argument("value", nargs="?", default=None)
+
+    p_st = sub.add_parser("storage", help="Inspect the ledger's storage, or copy the ledger to another one")
+    p_st.add_argument("action", nargs="?", default="status", choices=("status", "copy"))
+    p_st.add_argument("--from", dest="source", default=None, help="Database URL, ledger folder, or 'files' (default: the ledger in use)")
+    p_st.add_argument("--to", dest="target", default=None, help="Database URL, ledger folder, or 'files' (default: the ledger in use)")
 
     # init
     sub.add_parser("init", help="Initialize Vault directories and state ledger")
@@ -9946,13 +10230,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_dy.add_argument("--days", type=int, default=7)
 
     # selftest
-    sub.add_parser("selftest", help="Run >= 350 isolated self-test assertions in TemporaryDirectory")
+    sub.add_parser("selftest", help="Run >= 350 isolated self-test assertions in a temporary folder; with --database, in a temporary workspace there")
 
     return parser
 
 
 COMMAND_DISPATCH: Dict[str, Callable[[StateStore, argparse.Namespace], Any]] = {
     "init": cmd_init,
+    "storage": cmd_storage,
     "validate-dag": cmd_validate_dag,
     "add-topic": cmd_validate_dag,
     "status": cmd_status,
@@ -9992,6 +10277,9 @@ COMMAND_DISPATCH: Dict[str, Callable[[StateStore, argparse.Namespace], Any]] = {
 }
 
 
+VAULTLESS_COMMANDS: Tuple[str, ...] = ("selftest", "verify-expr", "calibrate", "assessor-audit", "gold")
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_arg_parser()
     try:
@@ -10001,17 +10289,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0 if code == 0 else int(ExitCode.VALIDATION_ERROR)
 
     try:
-        if args.command == "selftest":
-            # Never touch real Vault during selftest; pass a dummy tempdir gate
+        if args.command == "config":
+            print(json.dumps(cmd_config(args), indent=2, ensure_ascii=False))
+            return int(ExitCode.OK)
+
+        if args.command in VAULTLESS_COMMANDS:
+            # These need no vault, and selftest must never touch a real one: give them a throwaway
             with tempfile.TemporaryDirectory(prefix="mnemosyne_boot_") as boot_tmp:
-                boot_gate = VaultGate(vault_override=boot_tmp, state_override=boot_tmp)
-                boot_store = StateStore(boot_gate)
-                res = cmd_selftest(boot_store, args)
+                boot_store = StateStore(VaultGate(vault_override=boot_tmp, state_override=boot_tmp))
+                res = COMMAND_DISPATCH[args.command](boot_store, args)
             print(json.dumps(res, indent=2, ensure_ascii=False))
             return int(ExitCode.OK)
 
-        gate = VaultGate(vault_override=args.vault, state_override=args.state_dir)
-        store = StateStore(gate)
+        store = open_store(args)
         handler = COMMAND_DISPATCH.get(args.command)
         if handler is None:
             raise ValidationError(f"Unknown command {args.command!r}.")

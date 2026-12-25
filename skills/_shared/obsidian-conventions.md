@@ -7,11 +7,13 @@
 
 ## 1. The Inviolable Vault Sanctuary Law & `05 - Fleeting/` Partition (`CON-03`, `ASR-04`, Exit Code `2`)
 
-Mnemosyne operates directly inside the user's canonical Obsidian Vault (`MNEMOSYNE_VAULT_PATH`, defaulting to `/home/ozymandias/GoogleDrive/Obsidian/Vault` or submodule `<repo>/vault/Vault`).
+Mnemosyne operates directly inside the vault the user has configured (`mnemosyne.py config`, `MNEMOSYNE_VAULT_PATH` or `--vault`). There is no built-in default: if the engine reports that no vault is configured, ask the user for the folder and never guess one.
+
+The ledger is kept in that vault as files, or in a database when one is configured. Read it only through the engine's commands, never by opening ledger files: with a database they are absent or out of date.
 
 The Vault's `05 - Fleeting/` directory is partitioned into two strictly separated zones:
 1. **`05 - Fleeting/quicknotes/` (and any path in `05 - Fleeting/` outside `05 - Fleeting/mnemosyne/`):**
-   - Used by the user's **Omarchy QuickNote widget** (`~/.config/omarchy/shell.json`) and personal fleeting thoughts.
+   - The user's own quick notes and personal fleeting thoughts.
    - **Strictly Protected Sanctuary (`Exit Code 2`).**
 2. **`05 - Fleeting/mnemosyne/`:**
    - Dedicated Mnemosyne Fleeting workspace supporting the **Study Inbox** (`05 - Fleeting/mnemosyne/inbox/`) and **Full Zettelkasten Graduation** (`05 - Fleeting/mnemosyne/<Topic>/<Node Title>.md` $\rightarrow$ `02 - Areas/` or `04 - Permanent/`).
@@ -19,7 +21,7 @@ The Vault's `05 - Fleeting/` directory is partitioned into two strictly separate
 > [!CAUTION]
 > **HARD SANCTUARY & AIR-GAP BLOCK — EXIT CODE `2`**
 > 1. **Vault Sanctuaries:**
->    - **`05 - Fleeting/quicknotes/`** (Omarchy QuickNote widget directory configured in `~/.config/omarchy/shell.json`)
+>    - **`05 - Fleeting/quicknotes/`** (private quick notes)
 >    - **Any file or subdirectory inside `05 - Fleeting/` OUTSIDE `05 - Fleeting/mnemosyne/`** (e.g., `05 - Fleeting/secret.md`, `05 - Fleeting/personal/`)
 >    - **`.git/`** (Git repository internals)
 >    - **`.obsidian/`** (Obsidian workspace, plugin binaries, and hotkeys)
@@ -34,7 +36,7 @@ All Mnemosyne reads and writes are strictly confined to the following directory 
 
 | Vault Directory | Access Mode | Role, Lifecycle Stage & File Naming Convention |
 | :--- | :---: | :--- |
-| **`05 - Fleeting/quicknotes/`** *(and `05 - Fleeting/*` outside `mnemosyne/`)* | **FORBIDDEN (`Exit 2`)** | **Inviolable Sanctuary.** Omarchy QuickNote widget (`~/.config/omarchy/shell.json`) and personal scratch notes. Zero reads, zero writes. |
+| **`05 - Fleeting/quicknotes/`** *(and `05 - Fleeting/*` outside `mnemosyne/`)* | **FORBIDDEN (`Exit 2`)** | **Inviolable Sanctuary.** Private quick notes and personal scratch notes. Zero reads, zero writes. |
 | **`05 - Fleeting/mnemosyne/inbox/`** | Read / Write | **Study Inbox:** Raw study ideas, questions, paper snippets, or topic seeds dropped by the user or via `python3 scripts/mnemosyne.py inbox add`. Surfaced by `/coach` and `/learn` via `python3 scripts/mnemosyne.py inbox list`. |
 | **`05 - Fleeting/mnemosyne/<Topic>/`** | Read / Write | **Fleeting Study Drafts (`status: fleeting`):** `05 - Fleeting/mnemosyne/<Topic>/<Node Title>.md`. Holds in-progress / unmastered nodes (`learning`, `relearning`, `score <= 2`, or stashed drafts). **Never pushed to Anki before comprehension.** |
 | **`00 - Maps of Content/`** | Read / Write | **Topic Maps of Content:** `<Sanitized Topic Title> MoC.md` (e.g., `Raft Distributed Consensus MoC.md`). Contains topic progress summary, mastery table, and a Mermaid dependency DAG (`flowchart TD`) with live status badges (`✅`, `🔄`, `🔒`) and `[[Wikilinks]]`. |
@@ -42,7 +44,7 @@ All Mnemosyne reads and writes are strictly confined to the following directory 
 | **`04 - Permanent/`** | Read / Write | **Graduated Evergreen Notes (`status: permanent`):** `04 - Permanent/<Sanitized Node Title>.md`. Compiled when `note_target == "04 - Permanent"` (default) and the node passes blind assessment (`score >= 3` / `review` state). Eligible for `sync-anki` push to `Mnemosyne::<Domain>::<Topic>`. |
 | **`99 - Meta/00 - Templates/`** | **Read-Only** | User's Obsidian note templates (read-only reference; never overwritten). |
 | **`99 - Meta/attachments/`** | Read / Write | Self-verified visual artifacts: `<topic>-<node>.svg` (or `viz-<slug>-<ts>.svg`) and `<topic>-<node>-explorable.html` (or `viz-<slug>-<ts>.html`), plus `report.html` dashboard. |
-| **`99 - Meta/mnemosyne-state/`** | Read / Write | **Single Authoritative State Ledger (`HLD-01`):**<br>• `.mnemosyne.lock` (PID-checked POSIX advisory mutex)<br>• `learner-model.json` (FSRS-4.5 $W[0..16]$, retention target, preferences)<br>• `topics/<slug>.json` (Curriculum DAG, node rubrics, FSRS state, OCC metadata, `anki_note_id`, `anki_card_id`)<br>• `receipts/<slug>.jsonl` (Append-only cryptographic receipt ledger)<br>• `stash.jsonl` (Crash-safe ungraded learner productions)<br>• `misconceptions.json` & `experiments.json`<br>• `conflicts/<slug>--<node>--<ts>.md` (OCC & managed-block conflict snapshots) |
+| **`99 - Meta/mnemosyne-state/`** | Read / Write | **Single Authoritative State Ledger (`HLD-01`)**, unless a database is configured (then only `conflicts/` is written here):<br>• `.mnemosyne.lock` (PID-checked POSIX advisory mutex)<br>• `learner-model.json` (FSRS-4.5 $W[0..16]$, retention target, preferences)<br>• `topics/<slug>.json` (Curriculum DAG, node rubrics, FSRS state, OCC metadata, `anki_note_id`, `anki_card_id`)<br>• `receipts/<slug>.jsonl` (Append-only cryptographic receipt ledger)<br>• `stash.jsonl` (Crash-safe ungraded learner productions)<br>• `misconceptions.json` & `experiments.json`<br>• `conflicts/<slug>--<node>--<ts>.md` (OCC & managed-block conflict snapshots) |
 
 ### 2.1 Full Zettelkasten Graduation & Anki Promotion Workflow
 

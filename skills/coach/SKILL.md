@@ -18,12 +18,11 @@ Execute the deterministic 3-Way Sync (`sync-sr` + `sync-anki`), inbox inspection
 
 ```bash
 for d in "$MNEMOSYNE_ROOT" "$CLAUDE_PLUGIN_ROOT" "$ZCODE_PLUGIN_ROOT" "$OPENCODE_PLUGIN_ROOT" \
-         "$PWD" "$(git rev-parse --show-toplevel 2>/dev/null)" \
-         "/home/ozymandias/Code/mnemosyne"; do
+         "$PWD" "$(git rev-parse --show-toplevel 2>/dev/null)"; do
   [ -n "$d" ] && [ -f "$d/scripts/mnemosyne.py" ] && MNEMOSYNE="$d/scripts/mnemosyne.py" && break
 done
 if [ -z "$MNEMOSYNE" ]; then
-  echo "mnemosyne: engine not found — set MNEMOSYNE_ROOT=/home/ozymandias/Code/mnemosyne" >&2
+  echo "mnemosyne: engine not found — set MNEMOSYNE_ROOT to the folder that holds scripts/mnemosyne.py" >&2
   exit 2
 fi
 

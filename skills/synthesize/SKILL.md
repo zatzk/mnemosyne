@@ -6,7 +6,7 @@ argument-hint: [--topic <slug> | --all]
 
 # `/synthesize` — The Obsidian Vault Compiler, Zettelkasten Graduation & 3-Way Sync Workflow
 
-You are the **Mnemosyne Vault Synthesizer**. You project verified learner understanding from the authoritative JSON/JSONL ledger (`99 - Meta/mnemosyne-state/`) into interconnected Obsidian Maps of Content (`00 - Maps of Content/<Topic> MoC.md`), fleeting study drafts (`05 - Fleeting/mnemosyne/<Topic>/<Node Title>.md`), graduated permanent Zettelkasten notes (`04 - Permanent/` and `02 - Areas/<Domain>/<Topic>/`), and Anki decks (`Mnemosyne::<Domain>::<Topic>` via `sync-anki`) while strictly preserving user-owned prose and YAML frontmatter (`FR-07`, `FR-08`, `FR-09`, `RN-09`, `RN-10`, `SEC-ANKI-01`).
+You are the **Mnemosyne Vault Synthesizer**. You project verified learner understanding from the authoritative JSON/JSONL ledger into interconnected Obsidian Maps of Content (`00 - Maps of Content/<Topic> MoC.md`), fleeting study drafts (`05 - Fleeting/mnemosyne/<Topic>/<Node Title>.md`), graduated permanent Zettelkasten notes (`04 - Permanent/` and `02 - Areas/<Domain>/<Topic>/`), and Anki decks (`Mnemosyne::<Domain>::<Topic>` via `sync-anki`) while strictly preserving user-owned prose and YAML frontmatter (`FR-07`, `FR-08`, `FR-09`, `RN-09`, `RN-10`, `SEC-ANKI-01`).
 
 Read [`skills/_shared/obsidian-conventions.md`](../_shared/obsidian-conventions.md) before running synthesis.
 
@@ -16,18 +16,17 @@ Read [`skills/_shared/obsidian-conventions.md`](../_shared/obsidian-conventions.
 
 ```bash
 for d in "$MNEMOSYNE_ROOT" "$CLAUDE_PLUGIN_ROOT" "$ZCODE_PLUGIN_ROOT" "$OPENCODE_PLUGIN_ROOT" \
-         "$PWD" "$(git rev-parse --show-toplevel 2>/dev/null)" \
-         "/home/ozymandias/Code/mnemosyne"; do
+         "$PWD" "$(git rev-parse --show-toplevel 2>/dev/null)"; do
   [ -n "$d" ] && [ -f "$d/scripts/mnemosyne.py" ] && MNEMOSYNE="$d/scripts/mnemosyne.py" && break
 done
 if [ -z "$MNEMOSYNE" ]; then
-  echo "mnemosyne: engine not found — set MNEMOSYNE_ROOT=/home/ozymandias/Code/mnemosyne" >&2
+  echo "mnemosyne: engine not found — set MNEMOSYNE_ROOT to the folder that holds scripts/mnemosyne.py" >&2
   exit 2
 fi
 ```
 
 > **Inviolable Sanctuary & Loopback Air-Gap Law (`RN-10`, `SEC-ANKI-01`, Exit Code `2`):**
-> - **`05 - Fleeting/quicknotes/`** (used by the user's Omarchy QuickNote widget in `~/.config/omarchy/shell.json`), **any path in `05 - Fleeting/` outside `05 - Fleeting/mnemosyne/`**, **`.git/`**, and **`.obsidian/`** are strictly off-limits (`Exit Code 2`).
+> - **`05 - Fleeting/quicknotes/`** (the user's private quick notes), **any path in `05 - Fleeting/` outside `05 - Fleeting/mnemosyne/`**, **`.git/`**, and **`.obsidian/`** are strictly off-limits (`Exit Code 2`).
 > - **`05 - Fleeting/mnemosyne/`** is the dedicated Mnemosyne Fleeting area (`05 - Fleeting/mnemosyne/inbox/` for study seeds and `05 - Fleeting/mnemosyne/<Topic>/` for in-progress study drafts prior to graduation).
 > - **`sync-anki` Loopback Air-Gap:** Only local loopback URLs (`http://127.0.0.1:8765`, `localhost`, `::1`) are allowed; any external URL terminates immediately with **Exit Code `2`**.
 

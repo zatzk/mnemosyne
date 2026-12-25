@@ -18,16 +18,15 @@ Read `skills/_shared/pedagogy.md`, `skills/_shared/rubrics.md`, and `skills/_sha
 
 ## 0 · Resolve the Engine, Re-Anchor State & Check Study Inbox
 
-Never rely on conversational memory for schedules, frontier nodes, inbox items, or ungraded productions. Resolve `$MNEMOSYNE` and re-anchor from the authoritative ledger (`99 - Meta/mnemosyne-state/`) and the Study Inbox (`05 - Fleeting/mnemosyne/inbox/`):
+Never rely on conversational memory for schedules, frontier nodes, inbox items, or ungraded productions. Resolve `$MNEMOSYNE` and re-anchor from the authoritative ledger (through the engine only: it may be in the vault or in a database) and the Study Inbox (`05 - Fleeting/mnemosyne/inbox/`):
 
 ```bash
 for d in "$MNEMOSYNE_ROOT" "$CLAUDE_PLUGIN_ROOT" "$ZCODE_PLUGIN_ROOT" "$OPENCODE_PLUGIN_ROOT" \
-         "$PWD" "$(git rev-parse --show-toplevel 2>/dev/null)" \
-         "/home/ozymandias/Code/mnemosyne"; do
+         "$PWD" "$(git rev-parse --show-toplevel 2>/dev/null)"; do
   [ -n "$d" ] && [ -f "$d/scripts/mnemosyne.py" ] && MNEMOSYNE="$d/scripts/mnemosyne.py" && break
 done
 if [ -z "$MNEMOSYNE" ]; then
-  echo "mnemosyne: engine not found — set MNEMOSYNE_ROOT=/home/ozymandias/Code/mnemosyne" >&2
+  echo "mnemosyne: engine not found — set MNEMOSYNE_ROOT to the folder that holds scripts/mnemosyne.py" >&2
   exit 2
 fi
 
@@ -47,7 +46,7 @@ python3 "$MNEMOSYNE" inbox list
    - If due reviews exist ($\ge 5$ due items), offer a quick choice: **Clear due reviews first via `/review` (recommended — spacing beats bingeing)** or **Proceed straight to `/learn`**.
 4. **Shell & Vault Sanctuary Safety (`CON-03`, `SEC-MD-*`):**
    - **Never** pass learner text, productions, or JSON payloads inline on a shell command line; always write to `/tmp/mnemosyne-*.json` and pass `--file`.
-   - **Never** read or write inside `05 - Fleeting/quicknotes/` (Omarchy QuickNote widget), any path in `05 - Fleeting/` outside `05 - Fleeting/mnemosyne/`, `.git/`, or `.obsidian/` (hard Exit Code `2`).
+   - **Never** read or write inside `05 - Fleeting/quicknotes/` (private quick notes), any path in `05 - Fleeting/` outside `05 - Fleeting/mnemosyne/`, `.git/`, or `.obsidian/` (hard Exit Code `2`).
 
 ---
 
@@ -186,7 +185,7 @@ At the end of the node (or session batch):
    ```bash
    python3 "$MNEMOSYNE" receipt --file /tmp/mnemosyne-verdict.json
    ```
-   - `mnemosyne.py receipt` requires a sealed stash entry with matching `sid` + `stash_sha256` (a score with no sealed answer behind it is rejected), applies the FSRS-4.5 transition anchored to `captured_at`, appends to `99 - Meta/mnemosyne-state/receipts/<slug>.jsonl`, and drains the settled entry from `stash.jsonl`.
+   - `mnemosyne.py receipt` requires a sealed stash entry with matching `sid` + `stash_sha256` (a score with no sealed answer behind it is rejected), applies the FSRS-4.5 transition anchored to `captured_at`, appends to the topic's receipts, and drains the settled entry from `stash.jsonl`.
 4. **Handle Misconceptions, `probe_gap`, or Lapses (`score <= 2`):**
    - **If `misconception` / `misconceptions` is non-empty:** Log via `python3 "$MNEMOSYNE" misconception add --topic "<slug>" --node "<node_id>" --file /tmp/mnemosyne-misconception.json`.
    - **If `probe_gap` is non-empty (`RN-06`):** Inform the learner plainly that the rubric criterion was unasked by the probe, keep the honest grade, and immediately repair the node's `probe` or `rubric` via `python3 "$MNEMOSYNE" edit-node --topic "<slug>" --node "<node_id>" --file /tmp/mnemosyne-repair.json`.
