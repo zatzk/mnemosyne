@@ -286,13 +286,15 @@ class PostgresLedger(SqlLedger):
                 "pip install 'psycopg[binary]' (or your system's python-psycopg package)."
             ) from None
         self.driver_errors = (psycopg.Error,)
-        options: Dict[str, Any] = {"connect_timeout": 8, "application_name": "mnemosyne"}
+        options: Dict[str, Any] = {"application_name": "mnemosyne"}
         try:
             parts = urllib.parse.urlsplit(self.url)
             query = urllib.parse.parse_qs(parts.query)
             host = query.get("host", [parts.hostname or ""])[0]
         except ValueError as exc:
             raise self.error(f"Malformed database URL: {exc}") from None
+        if "connect_timeout" not in query and "PGCONNECT_TIMEOUT" not in os.environ:
+            options["connect_timeout"] = 8
         # Never fall back to sending answers in clear text over a network
         if host not in LOOPBACK_HOSTS and not host.startswith("/") and "sslmode" not in query and "PGSSLMODE" not in os.environ:
             options["sslmode"] = "require"

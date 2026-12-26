@@ -5130,6 +5130,56 @@ def cmd_next(store: StateStore, args: argparse.Namespace) -> Dict[str, Any]:
     }
 
 
+def session_reminder(args: argparse.Namespace) -> str:
+    """
+    What the SessionStart hook tells the agent about waiting work, or "" when there is none.
+    It only reads, so opening a session can never change the ledger. Topics are named by slug,
+    whose characters are restricted, because this text goes straight into the agent's context.
+    """
+    try:
+        store = open_store(args)
+        model = store.read_json("learner-model.json", quarantine=False) or {}
+        if (model.get("settings") or {}).get("ambient") == "off":
+            return ""
+        today_str = current_date().isoformat()
+        due: Dict[str, int] = {}
+        unreadable = 0
+        for slug in store.list_topic_slugs():
+            raw = store.read_json("topics", f"{slug}.json", quarantine=False)
+            if not isinstance(raw, dict):
+                unreadable += 1
+                continue
+            nodes = DAGEngine.normalize_topic_shape(raw, default_slug=slug).get("nodes", [])
+            count = sum(
+                1 for nd in nodes
+                if not nd.get("archived") and (DAGEngine.due_date(nd) or "9999") <= today_str
+            )
+            if count:
+                due[slug] = count
+        ungraded = len(store.read_jsonl("stash.jsonl"))
+    except StorageError as exc:
+        return f"Mnemosyne could not read the study database, so due reviews are unknown. {exc}"
+
+    facts: List[str] = []
+    if due:
+        ranked = sorted(due.items(), key=lambda kv: (-kv[1], kv[0]))
+        listed = ", ".join(f"{slug}: {count}" for slug, count in ranked[:3])
+        if len(ranked) > 3:
+            listed += f", and {len(ranked) - 3} more topics"
+        total = sum(due.values())
+        facts.append(f"{total} review{'' if total == 1 else 's'} due ({listed}).")
+    if ungraded:
+        facts.append(f"{ungraded} saved answer{'' if ungraded == 1 else 's'} not graded yet.")
+    if unreadable:
+        facts.append(f"{unreadable} topic{'' if unreadable == 1 else 's'} could not be read; `doctor` can check.")
+    if not facts:
+        return ""
+    return (
+        f"Mnemosyne study reminder: {' '.join(facts)} If you have not mentioned this yet, tell the user in one "
+        "short line and offer the mnemosyne review skill. Do not start it unless they ask."
+    )
+
+
 def cmd_probe(store: StateStore, args: argparse.Namespace) -> Dict[str, Any]:
     topic_slug = getattr(args, "topic", None) or getattr(args, "pos_topic", None)
     node_id = getattr(args, "node", None) or getattr(args, "pos_node", None)
@@ -9950,6 +10000,30 @@ def cmd_selftest(_store: StateStore, args: argparse.Namespace) -> Dict[str, Any]
                 check_raises(lambda: second.lock().__enter__(), ConcurrencyOrCorruptionError, 3, "A second process waits for the database lock, then gives up cleanly", "storage")
             second.append_jsonl({"sid": "later"}, "stash.jsonl")
             check(in_db.read_jsonl("stash.jsonl")[-1] == {"sid": "later"}, "The lock is released afterwards", "storage")
+            # The reminder shown when a session opens
+            as_files = flags(vault=str(test_vault), state_dir=str(back_dir))
+            os.environ["MNEMOSYNE_TODAY"] = "2099-01-01"
+            due_total = cmd_status(back, flags(topic=None))["totals"]["due"]
+            (back_dir / "topics" / "torn.json").write_text("{torn", encoding="utf-8")
+            untouched = {p: p.read_bytes() for p in back_dir.rglob("*") if p.is_file()}
+            reminder = session_reminder(as_files)
+            check(due_total > 0 and f"{due_total} reviews due (" in reminder and "1 topic could not be read" in reminder, "The session reminder counts the same reviews as status", "session")
+            check({p: p.read_bytes() for p in back_dir.rglob("*") if p.is_file()} == untouched, "The session reminder changes nothing", "session")
+            check("saved answer" in session_reminder(flags(vault=str(test_vault), database=copy_url)), "Ungraded answers are mentioned, also from a database", "session")
+            back.write_json({"settings": {"ambient": "off"}}, "learner-model.json")
+            check(session_reminder(as_files) == "", "settings.ambient=off silences the session reminder", "session")
+            check(session_reminder(flags(vault=str(own_vault))) == "", "No reminder when nothing is waiting", "session")
+            check("could not read" in session_reminder(flags(vault=str(own_vault), database="oracle://x/y")), "An unusable database is reported, not hidden", "session")
+            hook_text = (gate.repo_root / "hooks" / "session-start.sh").read_text(encoding="utf-8")
+            for hook_cmd in re.findall(r'mnemosyne\.py" ([a-z][a-z-]*)', hook_text) or [""]:
+                try:
+                    build_arg_parser().parse_args([hook_cmd])
+                    known = True
+                except SystemExit:
+                    known = False
+                check(known, f"The hook's engine command {hook_cmd!r} exists", "session")
+
+            os.environ["MNEMOSYNE_TODAY"] = "2026-10-18"
             for st_open in (in_db, other, second):
                 st_open.ledger.close()
 
@@ -10229,6 +10303,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_dy = sub.add_parser("decay", help="Project memory retrievability decay ahead by N days")
     p_dy.add_argument("--days", type=int, default=7)
 
+    sub.add_parser("session-start", help="Print a reminder of due reviews as plain text, or nothing (used by the SessionStart hook)")
+
     # selftest
     sub.add_parser("selftest", help="Run >= 350 isolated self-test assertions in a temporary folder; with --database, in a temporary workspace there")
 
@@ -10291,6 +10367,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     try:
         if args.command == "config":
             print(json.dumps(cmd_config(args), indent=2, ensure_ascii=False))
+            return int(ExitCode.OK)
+
+        if args.command == "session-start":
+            reminder = session_reminder(args)
+            if reminder:
+                print(reminder)
             return int(ExitCode.OK)
 
         if args.command in VAULTLESS_COMMANDS:

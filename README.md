@@ -102,7 +102,7 @@ mnemosyne/
 │   └── mnemosyne-artifact-smith.md          # Offline CSP-locked interactive HTML explorable builder
 ├── hooks/
 │   ├── hooks.json                           # SessionStart hook registration
-│   └── session-start.sh                     # Ambient due-review & stale-stash notifier
+│   └── session-start.sh                     # Reminder of due reviews & ungraded answers
 └── gold/
     └── assessor-gold.jsonl                  # >=258 calibrated & adversarial grading items for assessor-audit
 ```
@@ -258,6 +258,7 @@ Running `python3 scripts/mnemosyne.py sync-sr` (also invoked automatically befor
 ```bash
 # 1. Initialization, Health, Study Inbox & Self-Test
 python3 scripts/mnemosyne.py init
+python3 scripts/mnemosyne.py session-start          # the reminder shown when a session opens
 python3 scripts/mnemosyne.py inbox list
 python3 scripts/mnemosyne.py inbox add --title "Raft Pre-Vote Extension" --file /tmp/inbox-note.md
 python3 scripts/mnemosyne.py doctor [--repair]
@@ -334,6 +335,8 @@ Start your study block by invoking **`/coach`** in your coding agent (or running
   4. Recommends a focused **25-minute study plan** (e.g., *"10 min: clear 3 overdue reviews $\rightarrow$ 15 min: unlock `lsm-compaction`"*).
 
 #### 3. Clear Due Reviews (`10–15 min` — `/review` OR Obsidian SR OR Anki)
+When reviews are due, or a saved answer was never graded, the plugin tells your coding agent as a session opens, and the agent mentions it. To turn that off: `python3 scripts/mnemosyne.py model --set settings.ambient=off`.
+
 You can review due notes across three surfaces—all three stay bi-directionally synchronized:
 
 - **Option 1 — Deep Retrieval & Transfer in the Agent (`/review`):**

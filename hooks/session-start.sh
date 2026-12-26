@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Mnemosyne SessionStart hook: ambient due-count nudge & stale stash recovery prompt.
+# Mnemosyne SessionStart hook: reminds of due reviews and answers that were never graded.
 # Must never break a session: degrades cleanly to exit 0 on any failure.
 set -u
 
@@ -23,11 +23,9 @@ if [ -z "$ROOT" ] || [ ! -f "$ROOT/scripts/mnemosyne.py" ]; then
 fi
 [ -f "$ROOT/scripts/mnemosyne.py" ] || exit 0
 
+# hooks.json allows 10 seconds in all, so give up on an unreachable database well before that
+export PGCONNECT_TIMEOUT="${PGCONNECT_TIMEOUT:-5}"
 NUDGE="$(python3 "$ROOT/scripts/mnemosyne.py" session-start 2>/dev/null || true)"
-if [ -z "$NUDGE" ]; then
-  # Fallback to status summary if session-start outputs nothing
-  NUDGE="$(python3 "$ROOT/scripts/mnemosyne.py" status --brief 2>/dev/null || true)"
-fi
 [ -n "$NUDGE" ] || exit 0
 
 case "${MNEMOSYNE_HOOK_FORMAT:-}" in
