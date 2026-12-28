@@ -39,7 +39,7 @@ python3 "$MNEMOSYNE" stash count
    - **`sync-sr`:** If `sync-sr` detected notes where `sr-due != fsrs_due` and `mnemosyne_sid == node.last_sid`, report how many external Obsidian reviews were reconciled into FSRS-4.5 (`source: "obsidian-sr"`).
    - **`sync-anki`:** Pulls any reviews completed in Anki via `getReviewsOfCards`, logs receipts with `source: "anki"` (excluded from blind-graded `retention`/`refit`), and updates both FSRS-4.5 and Obsidian `sr-due`/`sr-interval`/`sr-ease` frontmatter. If Anki Desktop is closed, `sync-anki` gracefully returns `{"ok": true, "anki_online": false, "status": "skipped_offline"}` (`Exit Code 0`)—proceed silently without error.
 3. **Vault Sanctuary & Loopback Air-Gap (`CON-03`, `SEC-ANKI-01`):**
-   - `05 - Fleeting/quicknotes/` (Omarchy QuickNote widget), any path in `05 - Fleeting/` outside `05 - Fleeting/mnemosyne/`, `.git/`, and `.obsidian/` are strictly off-limits (`Exit Code 2`).
+   - `05 - Fleeting/` (with the Omarchy QuickNote widget), `.git/`, and `.obsidian/` are strictly off-limits (`Exit Code 2`).
    - `sync-anki` only talks to local loopback (`http://127.0.0.1:8765`, `localhost`, `::1`); any external URL terminates with `Exit Code 2`.
 
 ---

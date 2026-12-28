@@ -37,8 +37,8 @@ Route the visual request to **exactly one** specialized maker subagent based on 
 | Modality | Subagent | Select When... | Vault Artifact Target |
 | :--- | :--- | :--- | :--- |
 | **1. Discrete Topology** | **`mnemosyne-mermaid-maker`** | The concept is a dependency graph, state machine, protocol sequence, hierarchy, or bipartite quorum overlap (`flowchart TD`/`LR`, `sequenceDiagram`, `stateDiagram-v2`). | Native ```` ```mermaid ```` fence stored in `node.mermaid_block` and embedded inline in `## Visual Model`. |
-| **2. Spatial / Continuous Geometry** | **`mnemosyne-svg-maker`** | The concept requires exact 2D coordinates, vectors, geometric proofs, function plots, or contiguous memory/byte/packet layouts that Mermaid cannot position. | Staged at `/tmp/viz-output.svg` $\rightarrow$ registered via `mnemosyne.py artifact set` into `99 - Meta/attachments/<topic>-<node>.svg`. |
-| **3. Interactive Multi-Parameter Dynamics** | **`mnemosyne-artifact-smith`** | The node is a threshold concept (`threshold: true`), has `viz.affordance == "high"` with causal parameters (`causal-parameter`, `dynamic-process`), or has repeated lapses (`lapses >= 2`) requiring a `Predict -> Act -> Explain` simulation. | Staged at `/tmp/viz-output.html` $\rightarrow$ registered via `mnemosyne.py artifact set` into `99 - Meta/attachments/<topic>-<node>-explorable.html`. |
+| **2. Spatial / Continuous Geometry** | **`mnemosyne-svg-maker`** | The concept requires exact 2D coordinates, vectors, geometric proofs, function plots, or contiguous memory/byte/packet layouts that Mermaid cannot position. | Staged at `/tmp/viz-output.svg` $\rightarrow$ registered via `mnemosyne.py artifact set` into `Mnemosyne/attachments/<topic>-<node>.svg`. |
+| **3. Interactive Multi-Parameter Dynamics** | **`mnemosyne-artifact-smith`** | The node is a threshold concept (`threshold: true`), has `viz.affordance == "high"` with causal parameters (`causal-parameter`, `dynamic-process`), or has repeated lapses (`lapses >= 2`) requiring a `Predict -> Act -> Explain` simulation. | Staged at `/tmp/viz-output.html` $\rightarrow$ registered via `mnemosyne.py artifact set` into `Mnemosyne/attachments/<topic>-<node>-explorable.html`. |
 
 > **Anti-Decoration Gate:** If `viz.affordance == "none"` and the user did not explicitly request `/visualize`, do not generate a decorative diagram. Prose and `$LaTeX$` carry purely algebraic claims cleaner than box-and-arrow noise.
 
@@ -82,7 +82,7 @@ Spawn the chosen maker subagent in an isolated context window:
 
 ## 4 · Re-Synthesize the Obsidian Note (`FR-09`)
 
-Once the maker returns a verified Mermaid block or registered attachment in `99 - Meta/attachments/`, compile the visual directly into the node's Obsidian note (`## Visual Model` inside `<!-- mnemosyne:start/end -->`) and update `<Topic> MoC.md`:
+Once the maker returns a verified Mermaid block or registered attachment in `Mnemosyne/attachments/`, compile the visual directly into the node's Obsidian note (`## Visual Model` inside `<!-- mnemosyne:start/end -->`) and update `<Topic> MoC.md`:
 
 ```bash
 python3 "$MNEMOSYNE" synthesize --topic "<topic>"

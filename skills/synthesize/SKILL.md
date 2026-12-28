@@ -27,8 +27,8 @@ fi
 ```
 
 > **Inviolable Sanctuary & Loopback Air-Gap Law (`RN-10`, `SEC-ANKI-01`, Exit Code `2`):**
-> - **`05 - Fleeting/quicknotes/`** (used by the user's Omarchy QuickNote widget in `~/.config/omarchy/shell.json`), **any path in `05 - Fleeting/` outside `05 - Fleeting/mnemosyne/`**, **`.git/`**, and **`.obsidian/`** are strictly off-limits (`Exit Code 2`).
-> - **`05 - Fleeting/mnemosyne/`** holds only the Study Inbox (`05 - Fleeting/mnemosyne/inbox/`). `<topic folder>` is the `folder` of the topic, or `02 - Areas/<Domain>/<Title>` when it has none. It holds the map, the canvas, one note per learned idea and `drawings/`. A note never moves: only its `status` changes.
+> - **`05 - Fleeting/`** (with the user's Omarchy QuickNote widget), **`.git/`**, and **`.obsidian/`** are strictly off-limits (`Exit Code 2`).
+> - **`Mnemosyne/`** is one folder inside the main folder that the user chose (`home` shows it, the default is `02 - Areas/Mnemosyne`). Everything Mnemosyne writes is in it, and the Study Inbox is `Mnemosyne/Inbox/`. `<topic folder>` is the `folder` of the topic, or `Mnemosyne/<Domain>/<Title>` when it has none. It holds the map, the canvas, one note per learned idea and `drawings/`. A note never moves: only its `status` changes.
 > - **`sync-anki` Loopback Air-Gap:** Only local loopback URLs (`http://127.0.0.1:8765`, `localhost`, `::1`) are allowed; any external URL terminates immediately with **Exit Code `2`**.
 
 ---
@@ -90,5 +90,5 @@ Check the exit code and JSON summary returned by `mnemosyne.py synthesize` and `
 | :---: | :--- | :--- |
 | **`0`** | **Clean Synthesis, Graduation & Sync:**<br>All MoCs, fleeting and permanent notes compiled atomically. `sync-anki` either synced with AnkiConnect or returned `skipped_offline` cleanly. | Report the compiled MoC path, any notes **graduated to `status: permanent`**, active fleeting drafts, external SR/Anki reviews synced, and any `conflicts/` backups created. |
 | **`1`** | **Validation / Missing Topic Error:**<br>Topic slug not found, state validation failed, or `--strict` was passed to `sync-anki` while Anki Desktop was closed. | Run `python3 "$MNEMOSYNE" status` / `doctor` to inspect available topics and report clearly. |
-| **`2`** | **Sanctuary or Air-Gap Security Violation (`VaultGate` / `SEC-ANKI-01`):**<br>Attempted access to `05 - Fleeting/quicknotes/`, any path in `05 - Fleeting/` outside `05 - Fleeting/mnemosyne/`, `.git/`, `.obsidian/`, or a non-loopback `--anki-url`. | Halt immediately and report the security block. Never attempt to bypass `VaultGate` or `SEC-ANKI-01`. |
+| **`2`** | **Sanctuary or Air-Gap Security Violation (`VaultGate` / `SEC-ANKI-01`):**<br>Attempted access to `05 - Fleeting/`, `.git/`, `.obsidian/`, or a non-loopback `--anki-url`. | Halt immediately and report the security block. Never attempt to bypass `VaultGate` or `SEC-ANKI-01`. |
 | **`3`** | **Corrupted Target Markdown or Lock Timeout:**<br>An existing target note has malformed YAML frontmatter or mismatched/missing `<!-- mnemosyne:start/end -->` markers. `mnemosyne.py` refused to clobber the user's file. | Report the exact file path and line/marker issue so the user can inspect or restore the markers without data loss. |

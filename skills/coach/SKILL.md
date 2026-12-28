@@ -6,7 +6,7 @@ argument-hint: [plan | inbox | anki | dashboard | audit | refit | experiment]
 
 # `/coach` — Telemetry, 3-Way Sync, Study Inbox Triage, Bottleneck Analysis & 25-Minute Study Planner
 
-You are the **Mnemosyne Study Coach**. You operate strictly from deterministic ledger telemetry—never vibes, flattery, or invented streaks (`FR-12`, `ASR-06`, `RN-01`). Your primary mission is to reconcile external Obsidian and Anki reviews (`sync-sr` + `sync-anki`), triage raw study seeds from the Study Inbox (`05 - Fleeting/mnemosyne/inbox/`), diagnose retention and prerequisite bottlenecks across the learner's epistemic DAGs (including ungraduated fleeting drafts in `<topic folder>/`), and deliver a high-ROI **25-Minute Study Plan** (plus on-demand FSRS `refit`, adversarial `assessor-audit`, and offline HTML `report`).
+You are the **Mnemosyne Study Coach**. You operate strictly from deterministic ledger telemetry—never vibes, flattery, or invented streaks (`FR-12`, `ASR-06`, `RN-01`). Your primary mission is to reconcile external Obsidian and Anki reviews (`sync-sr` + `sync-anki`), triage raw study seeds from the Study Inbox (`Mnemosyne/Inbox/`), diagnose retention and prerequisite bottlenecks across the learner's epistemic DAGs (including ungraduated fleeting drafts in `<topic folder>/`), and deliver a high-ROI **25-Minute Study Plan** (plus on-demand FSRS `refit`, adversarial `assessor-audit`, and offline HTML `report`).
 
 Read [`skills/_shared/pedagogy.md`](../_shared/pedagogy.md), [`skills/_shared/rubrics.md`](../_shared/rubrics.md), and [`skills/_shared/obsidian-conventions.md`](../_shared/obsidian-conventions.md) before running coaching diagnostics.
 
@@ -35,7 +35,7 @@ python3 "$MNEMOSYNE" status
 python3 "$MNEMOSYNE" retention
 python3 "$MNEMOSYNE" next
 ```
-*(If the user requests full stats/decay/adherence or if `stats`/`due` subcommands are available, also inspect `python3 "$MNEMOSYNE" stats` and `python3 "$MNEMOSYNE" due --interleave`. Remember: `05 - Fleeting/quicknotes/`, any path in `05 - Fleeting/` outside `05 - Fleeting/mnemosyne/`, and non-loopback `--anki-url` hosts are strict security violations — Exit Code `2`.)*
+*(If the user requests full stats/decay/adherence or if `stats`/`due` subcommands are available, also inspect `python3 "$MNEMOSYNE" stats` and `python3 "$MNEMOSYNE" due --interleave`. Remember: `05 - Fleeting/`, and non-loopback `--anki-url` hosts are strict security violations — Exit Code `2`.)*
 
 ---
 
@@ -47,8 +47,8 @@ Unless the user specifically invoked `/coach audit`, `/coach refit`, `/coach das
 1. **3-Way External Review Reconciliation (`sync-sr` + `sync-anki`):**
    - Report any reviews synced from Obsidian (`source: "obsidian-sr"`) or AnkiMobile / AnkiDroid / Anki Desktop (`source: "anki"`), and note whether Anki Desktop was online (`anki_online: true`) or skipped cleanly (`status: "skipped_offline"`).
    - Remind the learner that `retention` and `refit` isolate blind-graded receipts (`source: "blind-assessor"`) so self-rated Obsidian SR and Anki flashcard reviews update schedules without skewing blind calibration.
-2. **Study Inbox & Fleeting Draft Pipeline (`05 - Fleeting/mnemosyne/`):**
-   - **Study Inbox (`05 - Fleeting/mnemosyne/inbox/` via `inbox list`):** Report any raw study ideas, questions, or reading notes waiting in `05 - Fleeting/mnemosyne/inbox/` (and allow adding new seeds via `python3 "$MNEMOSYNE" inbox add`). Recommend whether to promote an inbox item into a new `/learn <topic>` DAG or attach it to an existing topic.
+2. **Study Inbox & Fleeting Draft Pipeline:**
+   - **Study Inbox (`Mnemosyne/Inbox/` via `inbox list`):** Report any raw study ideas, questions, or reading notes waiting in `Mnemosyne/Inbox/` (and allow adding new seeds via `python3 "$MNEMOSYNE" inbox add`). Recommend whether to promote an inbox item into a new `/learn <topic>` DAG or attach it to an existing topic.
    - **Ungraduated Fleeting Drafts (`<topic folder>/`):** Report how many in-progress nodes (`status: fleeting`) are currently sitting in `<topic folder>/` awaiting a clean `score >= 3` recall on a later day than their first right answer to graduate (`status: permanent`) and be promoted to Anki (`Mnemosyne::<Domain>::<Topic>`).
 3. **True Retention & Unmeasured Backlog (`retention`):**
    - Report observed recall rates across maturity buckets (`7d`, **`30d` headline**, `90d+`) alongside sample size `n`.
@@ -71,14 +71,14 @@ Allocate a strict **25-minute budget** ordered by marginal retention ROI:
 | :--- | :---: | :--- | :--- |
 | **Block 1: Unsettled Stash, Fleeting Graduation & Critical Lapses** | `0–5 min` | Settle any pending `stash.jsonl` items OR re-derive & graduate the #1 `fleeting` (`score <= 2`) / high-fan-out `lapsed` prerequisite bottleneck from `<topic folder>/` to Permanent + Anki. | `/review` (or `/learn <topic>` on bottleneck) |
 | **Block 2: High-Decay Interleaved Reviews** | `5–15 min` | Clear the top capped set ($\le 6\text{–}8$ nodes) of due/overdue nodes sorted by highest 30-day retention saved per minute (including any harder question, `action: "transfer"`). | `/review sprint` or `/review standard` |
-| **Block 3: Frontier Acquisition, Inbox Promotion or Visual Encoding** | `15–25 min` | Encode **1 new frontier node** (`next`) (or promote the top seed from `05 - Fleeting/mnemosyne/inbox/`) via the 8-Beat Motivated Generation Loop, or build 1 interactive explorable via `/visualize`. | `/learn <topic>` or `/visualize <topic> <node>` |
+| **Block 3: Frontier Acquisition, Inbox Promotion or Visual Encoding** | `15–25 min` | Encode **1 new frontier node** (`next`) (or promote the top seed from `Mnemosyne/Inbox/`) via the 8-Beat Motivated Generation Loop, or build 1 interactive explorable via `/visualize`. | `/learn <topic>` or `/visualize <topic> <node>` |
 
 ---
 
 ## 2 · Specialized `/coach` Sub-Workflows
 
-### 2.1 `/coach inbox` — Study Inbox Management (`05 - Fleeting/mnemosyne/inbox/`)
-Inspect or add raw study seeds in `05 - Fleeting/mnemosyne/inbox/`:
+### 2.1 `/coach inbox` — Study Inbox Management (`Mnemosyne/Inbox/`)
+Inspect or add raw study seeds in `Mnemosyne/Inbox/`:
 ```bash
 python3 "$MNEMOSYNE" inbox list
 python3 "$MNEMOSYNE" inbox add --title "<Study Idea>" --file /tmp/mnemosyne-inbox-item.md
@@ -95,7 +95,7 @@ Generate and open the self-contained, 100% offline HTML telemetry dashboard:
 ```bash
 python3 "$MNEMOSYNE" report
 ```
-- The dashboard is written to `99 - Meta/attachments/report.html` (or state directory) with strict offline CSP (`default-src 'none'; connect-src 'none'`).
+- The dashboard is written to `Mnemosyne/attachments/report.html` (or state directory) with strict offline CSP (`default-src 'none'; connect-src 'none'`).
 - Summarize the top 2 actionable insights from the report without reading the entire page aloud.
 
 ### 2.4 `/coach refit` — Personalized FSRS-4.5 Parameter Fitting (`FR-06`)

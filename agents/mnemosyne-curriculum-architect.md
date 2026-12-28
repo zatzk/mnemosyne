@@ -93,7 +93,7 @@ Write your candidate DAG payload to `/tmp/mnemosyne-topic-<slug>.json` using the
   "slug": "consensus-raft",
   "title": "Raft Distributed Consensus",
   "domain": "Distributed Systems",
-  "folder": "02 - Areas/Computer Science/Distributed Systems/Raft Consensus",
+  "folder": "Computer Science/Distributed Systems/Raft Consensus",
   "goal": "Implement a fault-tolerant Raft log replication module from first principles",
   "nodes": [
     {
@@ -156,7 +156,7 @@ Write your candidate DAG payload to `/tmp/mnemosyne-topic-<slug>.json` using the
 
 ### Hard Schema Constraints (`CON-06`, `FR-02`)
 - `slug` and every node `id` MUST match `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$` (kebab-case).
-- `folder` (optional) is the one vault folder for everything about this topic, inside `02 - Areas/` or `04 - Permanent/`. Look at the folders that exist and choose the place where the learner would look for it. Without it the folder is `02 - Areas/<domain>/<title>`.
+- `folder` (optional) is the place of this topic inside the `Mnemosyne/` folder of the vault: the subject, then the topic (`Computer Science/SQL Indexes`), with an area in front for a large subject (`Languages/German/Articles`). Look at the folders that exist in it and spell them exactly the same. Without it the place is `<domain>/<title>`.
 - `title` of a node is short and simple, and starts with its place in the learning order: `4 Saying no with 不`. It is also the name of the note. No academic terms.
 - `edges.requires` MUST form a strict Directed Acyclic Graph (DAG) with topological `order` ($1, 2, \dots, N$) such that every prerequisite precedes its dependents.
 - `transfer_probes` MUST be a list of `{"probe": "...", "rubric": ["..."]}` objects, all with different questions, each with an optional `"level"` (`"use"` or `"judge"`). The older single `transfer_probe` string still loads, but it has no criteria of its own; do not write it.

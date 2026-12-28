@@ -74,14 +74,14 @@ Every HTML explorable written to `/tmp/viz-output.html` MUST satisfy all 7 claus
    ```bash
    python3 "$MNEMOSYNE" artifact set --topic "<T>" --node "<N>" --file /tmp/viz-output.html
    ```
-   - This validates the offline CSP, copies the artifact to `<vault>/99 - Meta/attachments/<topic>-<node>-explorable.html` (or `viz-<slug>-<ts>.html`), and records the attachment path on the node in `topics/<T>.json`.
+   - This validates the offline CSP, copies the artifact to `<vault>/Mnemosyne/attachments/<topic>-<node>-explorable.html` (or `viz-<slug>-<ts>.html`), and records the attachment path on the node in `topics/<T>.json`.
 
 ---
 
 ## 4. Required Output Format
 
 Return a concise report containing:
-1. The registered vault path (`99 - Meta/attachments/<topic>-<node>-explorable.html`) and `artifact set` JSON output.
+1. The registered vault path (`Mnemosyne/attachments/<topic>-<node>-explorable.html`) and `artifact set` JSON output.
 2. The completed 7-Clause QA Checklist:
    - `[x] Clause 1 (Prediction Gate): ...`
    - `[x] Clause 2 (Manipulable Model & Scaffold): ...`

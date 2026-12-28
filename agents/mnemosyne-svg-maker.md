@@ -55,12 +55,12 @@ You may iterate at most **3 times** (`attempt = 1..3`):
      - **Collisions:** Do arrows pass through text or do labels overlap? (If yes, adjust coordinate anchors).
      - **Contrast:** Does the figure include an explicit background or work on dark Obsidian themes?
      - If any flaw is detected, modify coordinates in `/tmp/viz-output.svg` and re-rasterize.
-3. **Register Artifact in the Obsidian Vault (`99 - Meta/attachments/`):**
+3. **Register Artifact in the Obsidian Vault (`Mnemosyne/attachments/`):**
    - Once verified, register the SVG with the deterministic CLI engine:
      ```bash
      python3 scripts/mnemosyne.py artifact set --topic "<T>" --node "<N>" --file /tmp/viz-output.svg
      ```
-   - This atomically copies `/tmp/viz-output.svg` into `<vault>/99 - Meta/attachments/<topic>-<node>.svg` (or `viz-<slug>-<ts>.svg`) and updates `node.artifact` in `topics/<T>.json`.
+   - This atomically copies `/tmp/viz-output.svg` into `<vault>/Mnemosyne/attachments/<topic>-<node>.svg` (or `viz-<slug>-<ts>.svg`) and updates `node.artifact` in `topics/<T>.json`.
 
 ---
 
@@ -70,7 +70,7 @@ When verification and registration succeed, end your response with:
 
 ```text
 RESULT:
-filename: <the registered attachment filename in 99 - Meta/attachments/>
+filename: <the registered attachment filename in Mnemosyne/attachments/>
 path: <the relative vault path returned by artifact set>
 embed: ![[<filename>|500]]
 ```

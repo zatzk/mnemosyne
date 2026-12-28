@@ -15,4 +15,4 @@ See [`skills/_shared/visual-routing.md`](./visual-routing.md) for the complete s
    - **Clause 4 (Mayer-Minimal Coherence):** Zero decorative clutter; text never runs concurrently over motion.
    - **Clause 5 (Self-Contained Dual-Theme):** 100% offline (`file://`), light/dark CSS custom properties, $< 120\text{ KB}$.
    - **Clause 6 (Blank-Page Ending):** Final reconstruction prompt from memory.
-   - **Clause 7 (Versioned & Registered):** Written to `/tmp/viz-output.html` and registered via `python3 scripts/mnemosyne.py artifact set --topic <T> --node <N> --file /tmp/viz-output.html` into `99 - Meta/attachments/`.
+   - **Clause 7 (Versioned & Registered):** Written to `/tmp/viz-output.html` and registered via `python3 scripts/mnemosyne.py artifact set --topic <T> --node <N> --file /tmp/viz-output.html` into `Mnemosyne/attachments/`.
