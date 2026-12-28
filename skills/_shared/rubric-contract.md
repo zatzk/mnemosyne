@@ -10,7 +10,8 @@ See [`skills/_shared/rubrics.md`](./rubrics.md) for the complete specification:
    - `score: 2` $\leftrightarrow$ `rating: "hard"`, `grade: "partial"` (Core present with missing secondary criterion, procedure `"slip"`, or `produced: false` ceiling)
    - `score: 3` $\leftrightarrow$ `rating: "good"`, `grade: "recalled"` (All criteria met, `produced: true`)
    - `score: 4` $\leftrightarrow$ `rating: "easy"`, `grade: "recalled"` (All criteria met with precision, `produced: true`, `confidence == 4`)
-3. **Hard Ceilings:**
+3. **One Question, One Rubric:** Each entry of `transfer_probes` carries its own `rubric`, and `stash add` puts the rubric of the question that was asked into the assessor envelope. A question without criteria of its own gets two general ones that point to `claim`. An entry may have a `level`: `use` (apply the idea) or `judge` (decide if something is right, and why).
+4. **Hard Ceilings:**
    - `produced: false` caps the score at `score <= 2` (`"hard"` / `"partial"`).
    - Zero criteria met or wrong central mechanism is always `score: 1` (`"again"` / `"lapsed"`).
    - `probe_gap: [<1-based-indices>]` flags unfair rubric criteria without inflating the grade.

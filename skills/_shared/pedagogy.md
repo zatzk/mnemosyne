@@ -68,7 +68,7 @@ flowchart LR
     Up --> Check{"Floor & Ceiling\nAdjacent?"}
     Down --> Check
     Check -->|No, <= ceil(log2 N) + 2| CLI
-    Check -->|Yes: Floor == Top| Credit["Pretest Receipts for Answered Nodes, Provisional Credit for the Rest"]
+    Check -->|Yes: Floor == Top| Credit["Credit Strand via Pretest Receipts"]
     Check -->|Yes: Ceiling == Root| RootStart["Anchor Lesson at Root Unconditional Truth"]
     Check -->|Yes: Bracketed| Plan["Present Mermaid DAG Plan from Ceiling"]
 ```
@@ -82,8 +82,6 @@ flowchart LR
    - Bracket each prerequisite strand in at most $\lceil \log_2 N \rceil + 2$ probes (capped at $\le 6$ probes per sitting so intake never feels like an interrogation).
 3. **Pretest Receipt Crediting (`RN-01`):**
    - Every node cleared during frontier probing is recorded via `stash add` (`event_kind: "pretest"`) $\rightarrow$ blind assessment / receipt settlement so FSRS schedules it far out rather than re-teaching known material.
-   - Ancestors that were skipped, not answered, are only *provisional*: they unlock their dependents and come due for a first blind check.
-   - A node unlocks its dependents while its last blind grade stands at `score >= 3` (or while it is provisional). A partial or a lapse does not unlock anything new.
 4. **Bare-Claim Diagnostic Quiz Construction (When Using Multiple-Choice Probes):**
    - **Rule 1 (Zero Justification in Options):** Every option must be a bare claim of identical grain size and length. Never include *"because..."* in the correct option.
    - **Rule 2 (Misconception Mutation):** Write the true claim first, then generate each distractor by mutating the claim under one real, documented misconception.

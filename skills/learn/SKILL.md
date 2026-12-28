@@ -1,6 +1,6 @@
 ---
 name: learn
-description: First-principles topic acquisition workflow for Mnemosyne. Orchestrates Study Inbox triage (`inbox list`/`inbox add`), Epistemic Researcher scoping, Curriculum Architect DAG construction, Binary-Search Prerequisite Frontier Probing (`next --frontier-of` / `probe`), 3Blue1Brown Motivated Discovery + 8-Beat Generation-First Tutoring, Cryptographic Claim-Check Stashing (`stash add` -> `stash export-assessor`), Blind Assessor grading (`mnemosyne-assessor` -> `receipt`), and Full Zettelkasten Graduation synthesis (`05 - Fleeting/mnemosyne/<Topic>/` -> `02 - Areas/` or `04 - Permanent/`).
+description: First-principles topic acquisition workflow for Mnemosyne. Orchestrates Study Inbox triage (`inbox list`/`inbox add`), Epistemic Researcher scoping, Curriculum Architect DAG construction, Binary-Search Prerequisite Frontier Probing (`next --frontier-of` / `probe`), 3Blue1Brown Motivated Discovery + 8-Beat Generation-First Tutoring, Cryptographic Claim-Check Stashing (`stash add` -> `stash export-assessor`), Blind Assessor grading (`mnemosyne-assessor` -> `receipt`), and Full Zettelkasten Graduation synthesis (`<topic folder>/` -> `<topic folder>/`).
 argument-hint: <topic> | continue | inbox
 ---
 
@@ -18,15 +18,16 @@ Read `skills/_shared/pedagogy.md`, `skills/_shared/rubrics.md`, and `skills/_sha
 
 ## 0 · Resolve the Engine, Re-Anchor State & Check Study Inbox
 
-Never rely on conversational memory for schedules, frontier nodes, inbox items, or ungraded productions. Resolve `$MNEMOSYNE` and re-anchor from the authoritative ledger (through the engine only: it may be in the vault or in a database) and the Study Inbox (`05 - Fleeting/mnemosyne/inbox/`):
+Never rely on conversational memory for schedules, frontier nodes, inbox items, or ungraded productions. Resolve `$MNEMOSYNE` and re-anchor from the authoritative ledger (`99 - Meta/mnemosyne-state/`) and the Study Inbox (`05 - Fleeting/mnemosyne/inbox/`):
 
 ```bash
 for d in "$MNEMOSYNE_ROOT" "$CLAUDE_PLUGIN_ROOT" "$ZCODE_PLUGIN_ROOT" "$OPENCODE_PLUGIN_ROOT" \
-         "$PWD" "$(git rev-parse --show-toplevel 2>/dev/null)"; do
+         "$PWD" "$(git rev-parse --show-toplevel 2>/dev/null)" \
+         "$HOME/Code/mnemosyne"; do
   [ -n "$d" ] && [ -f "$d/scripts/mnemosyne.py" ] && MNEMOSYNE="$d/scripts/mnemosyne.py" && break
 done
 if [ -z "$MNEMOSYNE" ]; then
-  echo "mnemosyne: engine not found — set MNEMOSYNE_ROOT to the folder that holds scripts/mnemosyne.py" >&2
+  echo "mnemosyne: engine not found — set MNEMOSYNE_ROOT=$HOME/Code/mnemosyne" >&2
   exit 2
 fi
 
@@ -46,20 +47,20 @@ python3 "$MNEMOSYNE" inbox list
    - If due reviews exist ($\ge 5$ due items), offer a quick choice: **Clear due reviews first via `/review` (recommended — spacing beats bingeing)** or **Proceed straight to `/learn`**.
 4. **Shell & Vault Sanctuary Safety (`CON-03`, `SEC-MD-*`):**
    - **Never** pass learner text, productions, or JSON payloads inline on a shell command line; always write to `/tmp/mnemosyne-*.json` and pass `--file`.
-   - **Never** read or write inside `05 - Fleeting/quicknotes/` (private quick notes), any path in `05 - Fleeting/` outside `05 - Fleeting/mnemosyne/`, `.git/`, or `.obsidian/` (hard Exit Code `2`).
+   - **Never** read or write inside `05 - Fleeting/quicknotes/` (Omarchy QuickNote widget), any path in `05 - Fleeting/` outside `05 - Fleeting/mnemosyne/`, `.git/`, or `.obsidian/` (hard Exit Code `2`).
 
 ---
 
 ## 1 · Intake & Epistemological Scoping (`AC-LEARN-01`)
 
 ### 1.1 Continuing an Existing Topic (`/learn continue` or existing `<topic>`)
-- Run `python3 "$MNEMOSYNE" next --topic <slug>` to locate the next frontier node (including any in-progress fleeting draft in `05 - Fleeting/mnemosyne/<Topic>/`) and resume at Step 3 (if unprobed) or Step 4.
+- Run `python3 "$MNEMOSYNE" next --topic <slug>` to locate the next frontier node (including any in-progress fleeting draft in `<topic folder>/`) and resume at Step 3 (if unprobed) or Step 4.
 
 ### 1.2 New Topic Intake (or Promoting from `05 - Fleeting/mnemosyne/inbox/`)
 1. **Clarify the Terminal Goal & Session Mode:**
    - Use `ask_question` (or a brief 2-question intake) to pin down:
      - **Concrete Goal:** *"What do you want to be able to build, prove, derive, or debug with this topic?"*
-     - **Graduated Target Vault Folder (`note_target`):** `"04 - Permanent"` (default for evergreen concepts) or `"02 - Areas"` (with `<Domain>/<Topic>` subfolder once graduated from `05 - Fleeting/mnemosyne/<Topic>/`).
+     - **Vault folder of the topic (`folder`):** the one place for its map, canvas and notes, inside `02 - Areas/` or `04 - Permanent/`. Look at the folders that exist and propose the fitting one (e.g., `02 - Areas/Linguistics/Mandarin/HSK 1 Foundations`). Default: `02 - Areas/<Domain>/<Title>`.
      - **Session Mode:** `sprint` (~1 node, 5–10 min), `standard` (~2–3 nodes, 25 min), or `deep` (~4–5 nodes, 60 min).
 2. **Fact-Check Foundations with `mnemosyne-researcher`:**
    - Spawn the isolated **`mnemosyne-researcher`** subagent to verify the domain's **Unconditional Truths**, generative definitions, motivating failure modes, exact `$LaTeX$` formulas, and documented misconceptions.
@@ -91,13 +92,12 @@ Before teaching, locate the exact boundary of the learner's existing understandi
    - **Solid Answer (`produced: true`, criteria met):**
      - Raise `floor` to this node.
      - Stash the response with `"event_kind": "pretest"` (`python3 "$MNEMOSYNE" stash add --file /tmp/mnemosyne-pretest.json`) so verified prior mastery is credited via receipt (`RN-01`).
-     - `probe <topic> <node> pass` alone gives *provisional* credit: it unlocks the next nodes and books a first blind check (`action: "verify"` in `next`), but earns no receipt and graduates nothing.
      - Jump **sharply upward** to the midpoint of the remaining upper chain.
    - **Miss / Gap (`produced: false` or criteria missed):**
      - Lower `ceiling` to this node (reassure flatly: *"Good—locating the exact frontier before exposition triggers the pretesting effect"*).
      - Narrow downward to pin the exact edge between `floor` and `ceiling`.
 4. **Termination Conditions:**
-   - **`floor == top`:** The entire prerequisite strand is already known. Nodes graded through `pretest` receipts are learned; the rest are provisional until their first blind check.
+   - **`floor == top`:** The entire prerequisite strand is already mastered and credited via `pretest` receipts.
    - **`ceiling == root`:** Foundational gap identified; anchor the teaching plan at the root node's **Unconditional Truth**.
    - **Adjacent `floor` and `ceiling`:** The teaching frontier starts immediately at `ceiling`.
 
@@ -108,7 +108,7 @@ Before teaching, locate the exact boundary of the learner's existing understandi
 Before starting node exposition, present the concise **2-Part Plan Checkpoint** and wait for the learner's explicit go-ahead:
 
 1. **Prose Approach (2–4 sentences):** State where their prerequisite floor sits, which root Unconditional Truths we will anchor on first, and the motivated path to their goal.
-2. **Mermaid Dependency Map:** Render a clean ```` ```mermaid ```` `flowchart TD` showing the DAG from the Unconditional Truth roots (`✅` learned via a blind `pretest` grade, `🔄` provisional, `🎯` active frontier, `🔒` downstream target) down to the terminal goal.
+2. **Mermaid Dependency Map:** Render a clean ```` ```mermaid ```` `flowchart TD` showing the DAG from the Unconditional Truth roots (`✅` credited via pretest, `🎯` active frontier, `🔒` downstream target) down to the terminal goal.
 3. **Wait for Go-Ahead:** Do not begin Step 4 until the learner confirms the plan (or adjusts scope via `add-topic --replace` / `--extend`).
 
 ---
@@ -121,13 +121,15 @@ For each frontier node in topological order (within the session mode budget):
 python3 "$MNEMOSYNE" next --topic "<slug>"
 ```
 
+**Use the node's `lesson` when it has one:** `problem` and `guess` for Beats 1–2, `hint` for Beat 3, `idea`, `drawing`, `examples` and `why` for Beat 4, `exercise` before Beat 7. The Study Dock teaches the same lesson, so the learner may already know it: ask first.
+
 Execute the **8 Beats** from `skills/_shared/pedagogy.md`:
 1. **Beat 1 — OPEN A GAP (Pain before Pill):** Pose the concrete failure mode or problem that makes this node necessary right now.
 2. **Beat 2 — PREDICT / ATTEMPT (Generation First — `RN-02`):**
    - **`concept` node:** Ask the learner to predict the invariant, propose a rule across contrasting cases, or attempt the bridge from the prerequisite node.
    - **`procedure` node:** Run the **4-Step Worked-Example Ladder** (L1 Worked Example $\rightarrow$ L2 Completion $\rightarrow$ L3 Faded Interior $\rightarrow$ L4 Cold Solve on a fresh variant verified via `python3 "$MNEMOSYNE" verify-expr`).
    - **`fact` node (`arbitrary: true`):** Skip artificial derivation theater; establish a concrete structural hook or mnemonic.
-   - *Autonomy Override:* If the learner says *"just tell me"*, comply immediately without lecturing, and set `"produced": false` for this node (hard-capping the score at `score <= 2` per `skills/_shared/rubrics.md`, which keeps the synthesized note in `05 - Fleeting/mnemosyne/<Topic>/` as `status: fleeting` until independently recalled in a future session).
+   - *Autonomy Override:* If the learner says *"just tell me"*, comply immediately without lecturing, and set `"produced": false` for this node (hard-capping the score at `score <= 2` per `skills/_shared/rubrics.md`, which keeps the synthesized note in `<topic folder>/` as `status: fleeting` until independently recalled in a future session).
 3. **Beat 3 — STRUGGLE (Within `hint_budget`):** Offer at most 1–2 graduated hints (H1 Orient $\rightarrow$ H2 Activate Prerequisite $\rightarrow$ H3 Skeleton $\rightarrow$ H4 Worked Step), waiting for a real attempt after each rung.
 4. **Beat 4 — RESOLVE (Unconditional Truth + 3B1B Motivated Discovery):**
    - State the **Unconditional Truth** plainly (caveat-free universal statement or generative definition, with all math in `$LaTeX$`). Confirm it reads as rock-solid to the learner.
@@ -185,7 +187,7 @@ At the end of the node (or session batch):
    ```bash
    python3 "$MNEMOSYNE" receipt --file /tmp/mnemosyne-verdict.json
    ```
-   - `mnemosyne.py receipt` requires a sealed stash entry with matching `sid` + `stash_sha256` (a score with no sealed answer behind it is rejected), applies the FSRS-4.5 transition anchored to `captured_at`, appends to the topic's receipts, and drains the settled entry from `stash.jsonl`.
+   - `mnemosyne.py receipt` verifies `sid` + `stash_sha256`, applies the FSRS-4.5 transition anchored to `captured_at`, appends to `99 - Meta/mnemosyne-state/receipts/<slug>.jsonl`, and drains the settled entry from `stash.jsonl`.
 4. **Handle Misconceptions, `probe_gap`, or Lapses (`score <= 2`):**
    - **If `misconception` / `misconceptions` is non-empty:** Log via `python3 "$MNEMOSYNE" misconception add --topic "<slug>" --node "<node_id>" --file /tmp/mnemosyne-misconception.json`.
    - **If `probe_gap` is non-empty (`RN-06`):** Inform the learner plainly that the rubric criterion was unasked by the probe, keep the honest grade, and immediately repair the node's `probe` or `rubric` via `python3 "$MNEMOSYNE" edit-node --topic "<slug>" --node "<node_id>" --file /tmp/mnemosyne-repair.json`.
@@ -194,8 +196,9 @@ At the end of the node (or session batch):
    ```bash
    python3 "$MNEMOSYNE" synthesize --topic "<slug>"
    ```
-   - **Fleeting Drafts (`score <= 2` or stashed/in-progress):** Written to `05 - Fleeting/mnemosyne/<Topic>/<Node Title>.md` with `status: fleeting`.
-   - **Full Zettelkasten Graduation (`score >= 3` / `review` state):** Automatically graduates the note from `05 - Fleeting/mnemosyne/<Topic>/` to `04 - Permanent/<Node Title>.md` or `02 - Areas/<Domain>/<Topic>/<Node Title>.md` with `status: permanent`, carrying over any user prose outside `<!-- mnemosyne:start/end -->` and removing the fleeting draft.
-   - Updates `00 - Maps of Content/<Topic> MoC.md` with live mastery badges (`✅`, `🔄`, `🔒`).
+   - **Fleeting Drafts (not yet remembered on a later day):** Written to `<topic folder>/<Node Title>.md` with `status: fleeting`.
+   - **Full Zettelkasten Graduation (remembered again (`score >= 3`) on a later day than the first right answer, so never in the session that teaches it):** The same note gets `status: permanent`. User prose outside `<!-- mnemosyne:start/end -->` stays as it is.
+   - **Next ideas open on the first right answer:** a node answered with `score <= 2` only keeps its dependents closed until one attempt reaches `score >= 3`. A later lapse never closes them again.
+   - Updates `<topic folder>/<Topic> MoC.md` with live mastery badges (`✅`, `🔄`, `🔒`).
 6. **Close with Receipt Strip:**
-   - Display a compact receipt summary (nodes graded, `score`/`grade`, whether each note graduated to `04 - Permanent/` / `02 - Areas/` or remains a fleeting draft in `05 - Fleeting/mnemosyne/<Topic>/`, FSRS stability $S$ in days, and next `fsrs_due` date).
+   - Display a compact receipt summary (nodes graded, `score`/`grade`, whether each note is permanent or still fleeting, FSRS stability $S$ in days, and next `fsrs_due` date).

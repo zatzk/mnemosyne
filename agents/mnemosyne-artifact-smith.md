@@ -14,7 +14,8 @@ You are Mnemosyne's **Interactive Explorable Author**. In the tradition of Bret 
 
 ```bash
 for d in "$MNEMOSYNE_ROOT" "$CLAUDE_PLUGIN_ROOT" "$ZCODE_PLUGIN_ROOT" "$OPENCODE_PLUGIN_ROOT" \
-         "$PWD" "$(git rev-parse --show-toplevel 2>/dev/null)"; do
+         "$PWD" "$(git rev-parse --show-toplevel 2>/dev/null)" \
+         "$HOME/Code/mnemosyne"; do
   [ -n "$d" ] && [ -f "$d/scripts/mnemosyne.py" ] && MNEMOSYNE="$d/scripts/mnemosyne.py" && break
 done
 [ -n "$MNEMOSYNE" ] || { echo "mnemosyne: engine not found" >&2; exit 2; }

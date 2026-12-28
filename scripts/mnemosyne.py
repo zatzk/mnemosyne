@@ -3,7 +3,7 @@
 Mnemosyne Core Engine — Deterministic CLI-First FSRS-4.5 & Zettelkasten Study Engine.
 
 Implements RFC-MNEMOSYNE-CORE-001 (v1.1.0) and PRD-MNEMOSYNE-CORE-001 (v1.1.0).
-Python 3.10+ standard-library-only engine, offline unless a database is configured, structured into 8 strict LLD layers:
+Air-gapped Python 3.10+ standard-library-only engine structured into 8 strict LLD layers:
   Section 0 — Domain Exceptions & Value Objects
   Section 1 — VaultGate (Security, Sanctuary & Path Boundary)
   Section 2 — LockMgr & StateStore (POSIX PID Mutex, Atomic I/O & OCC)
@@ -18,12 +18,11 @@ Python 3.10+ standard-library-only engine, offline unless a database is configur
 import argparse
 import ast
 import base64
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 from enum import Enum
 import hashlib
 import html
-import http.client
 import http.server
 import json
 import math
@@ -78,9 +77,6 @@ ALLOWED_STDLIB_IMPORTS: Tuple[str, ...] = (
     "uuid",
     "webbrowser",
 )
-
-# Shipped next to this file, and loaded only when a database is configured
-LOCAL_MODULES: Tuple[str, ...] = ("mnemosyne_storage",)
 
 FORBIDDEN_AST_CALLS: Tuple[str, ...] = (
     "eval",
@@ -139,10 +135,6 @@ class SanctuaryViolationError(MnemosyneError):
     """Exit code 2: Sanctuary violation (05 - Fleeting, .git, .obsidian, traversal, allowlist)."""
 
     exit_code = ExitCode.SANCTUARY_VIOLATION
-
-
-class StorageError(MnemosyneError):
-    """The configured database cannot be reached or used (Exit Code 1)."""
 
 
 class ConcurrencyOrCorruptionError(MnemosyneError):
@@ -321,6 +313,7 @@ class ReceiptRecord:
     fsrs_transition: Dict[str, Any]
     artifact_present: bool
     engine_version: str = ENGINE_VERSION
+    probe: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -349,6 +342,7 @@ class ReceiptRecord:
             "fsrs_transition": dict(self.fsrs_transition),
             "artifact_present": self.artifact_present,
             "engine_version": self.engine_version,
+            **({"probe": self.probe} if self.probe is not None else {}),
         }
 
 
@@ -359,7 +353,6 @@ class NoteEnvelope:
     st_mtime_ns: int
     st_size: int
     status: str = "permanent"
-    fleeting_path: Optional[str] = None
     anki_note_id: Optional[int] = None
     anki_card_id: Optional[int] = None
     last_anki_revlog_id: Optional[int] = None
@@ -373,8 +366,6 @@ class NoteEnvelope:
             "st_mtime_ns": int(self.st_mtime_ns),
             "st_size": int(self.st_size),
         }
-        if self.fleeting_path:
-            d["fleeting_path"] = self.fleeting_path
         if self.anki_note_id is not None:
             d["anki_note_id"] = int(self.anki_note_id)
         if self.anki_card_id is not None:
@@ -462,6 +453,16 @@ def current_iso_timestamp() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def local_day(stamp: Any) -> Optional[date]:
+    """The learner's own calendar day for a timestamp; two answers in one evening share it."""
+    text = str(stamp or "").strip()
+    try:
+        moment = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return parse_iso_date(text)
+    return moment.astimezone().date() if moment.tzinfo else moment.date()
+
+
 def parse_iso_date(s: Any) -> Optional[date]:
     if not s or not isinstance(s, str):
         return None
@@ -504,60 +505,10 @@ REQUIRED_CSP_DIRECTIVES: Tuple[str, ...] = (
 )
 
 
-class Settings:
-    """
-    Where this installation keeps things. A command-line flag wins over an environment variable,
-    which wins over the config file (`mnemosyne.py config`). Nothing is assumed about the machine.
-    """
-
-    KEYS: Dict[str, str] = {
-        "vault": "MNEMOSYNE_VAULT_PATH",
-        "database": "MNEMOSYNE_DATABASE_URL",
-        "workspace": "MNEMOSYNE_WORKSPACE",
-    }
-
-    @staticmethod
-    def path() -> Path:
-        explicit = os.environ.get("MNEMOSYNE_CONFIG")
-        if explicit:
-            return Path(explicit).expanduser()
-        base = os.environ.get("XDG_CONFIG_HOME") or "~/.config"
-        return Path(base).expanduser() / "mnemosyne" / "config.json"
-
-    @classmethod
-    def read_file(cls) -> Dict[str, str]:
-        try:
-            data = json.loads(cls.path().read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            return {}
-        except (OSError, ValueError) as exc:
-            raise ValidationError(f"Cannot read the config file {str(cls.path())!r}: {exc}") from exc
-        if not isinstance(data, dict):
-            raise ValidationError(f"The config file {str(cls.path())!r} must hold a JSON object.")
-        return {k: v for k, v in data.items() if k in cls.KEYS and isinstance(v, str) and v.strip()}
-
-    @classmethod
-    def write_file(cls, values: Dict[str, str]) -> None:
-        target = cls.path()
-        target.parent.mkdir(parents=True, exist_ok=True)
-        # mkstemp creates the file readable by its owner only: a database URL can hold a password
-        fd, tmp_path = tempfile.mkstemp(dir=str(target.parent), prefix=".mnemosyne_tmp_")
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(json.dumps(values, indent=2, ensure_ascii=False) + "\n")
-        os.replace(tmp_path, str(target))
-
-    @classmethod
-    def lookup(cls, key: str) -> Tuple[Optional[str], Optional[str]]:
-        """(value, where it came from)"""
-        env = os.environ.get(cls.KEYS[key], "").strip()
-        if env:
-            return env, "environment"
-        value = cls.read_file().get(key)
-        return (value, "config file") if value else (None, None)
-
-
 class VaultGate:
     """Single security boundary enforcing Sanctuary exclusions (Exit Code 2) and path containment."""
+
+    DEFAULT_HOST_VAULT = Path("~/GoogleDrive/Obsidian/Vault").expanduser()
 
     def __init__(
         self,
@@ -566,37 +517,53 @@ class VaultGate:
         repo_root: Optional[Path] = None,
     ) -> None:
         self.repo_root = (repo_root or Path(__file__).resolve().parent.parent).resolve()
-        self.vault_root = self._resolve_vault(vault_override)
-        self.state_dir = self._resolve_state_dir(state_override)
+        self.vault_root, self.is_canonical_vault = self._resolve_vault(vault_override)
+        self.state_dir, self.mirror_state_dir = self._resolve_state_dirs(state_override)
 
-    def _resolve_vault(self, vault_override: Optional[Union[str, Path]]) -> Path:
-        raw = str(vault_override) if vault_override else Settings.lookup("vault")[0]
-        if raw is None:
-            # A vault kept next to the engine
-            for beside in (self.repo_root / "vault" / "Vault", self.repo_root / "vault"):
-                if (beside / "00 - Maps of Content").is_dir():
-                    return beside.resolve(strict=False)
-            raise ValidationError(
-                "No vault is configured. Choose the folder that holds (or will hold) your notes with "
-                "`mnemosyne.py config set vault /path/to/folder`, set MNEMOSYNE_VAULT_PATH, or pass --vault."
+    def _resolve_vault(self, vault_override: Optional[Union[str, Path]]) -> Tuple[Path, bool]:
+        raw_override = vault_override or os.environ.get("MNEMOSYNE_VAULT_PATH")
+        if raw_override:
+            p = Path(str(raw_override)).expanduser()
+            self._check_parts_for_sanctuary(p)
+            resolved = p.resolve(strict=False)
+            self._check_parts_for_sanctuary(resolved)
+            if (resolved / "Vault" / "00 - Maps of Content").is_dir():
+                resolved = (resolved / "Vault").resolve(strict=False)
+            is_canon = resolved == self.DEFAULT_HOST_VAULT.resolve(strict=False) or (
+                resolved == (self.repo_root / "vault" / "Vault").resolve(strict=False)
             )
-        p = Path(raw).expanduser()
-        self._check_parts_for_sanctuary(p)
-        resolved = p.resolve(strict=False)
-        self._check_parts_for_sanctuary(resolved)
-        if (resolved / "Vault" / "00 - Maps of Content").is_dir():
-            resolved = (resolved / "Vault").resolve(strict=False)
-        return resolved
+            return resolved, is_canon
 
-    def _resolve_state_dir(self, state_override: Optional[Union[str, Path]]) -> Path:
+        # Priority 2: ~/GoogleDrive/Obsidian/Vault
+        host_vault = self.DEFAULT_HOST_VAULT
+        if (host_vault / "Vault" / "00 - Maps of Content").is_dir():
+            return (host_vault / "Vault").resolve(strict=False), True
+        if host_vault.is_dir():
+            return host_vault.resolve(strict=False), True
+
+        # Priority 3: <repo>/vault/Vault
+        sub_vault = self.repo_root / "vault" / "Vault"
+        if sub_vault.is_dir():
+            return sub_vault.resolve(strict=False), True
+
+        return (self.repo_root / "vault" / "Vault").resolve(strict=False), False
+
+    def _resolve_state_dirs(
+        self, state_override: Optional[Union[str, Path]]
+    ) -> Tuple[Path, Optional[Path]]:
         raw_state = state_override or os.environ.get("MNEMOSYNE_STATE_DIR")
-        if not raw_state:
-            return self.vault_root / "99 - Meta" / "mnemosyne-state"
-        sp = Path(str(raw_state)).expanduser()
-        self._check_parts_for_sanctuary(sp)
-        resolved_sp = sp.resolve(strict=False)
-        self._check_parts_for_sanctuary(resolved_sp)
-        return resolved_sp
+        if raw_state:
+            sp = Path(str(raw_state)).expanduser()
+            self._check_parts_for_sanctuary(sp)
+            resolved_sp = sp.resolve(strict=False)
+            self._check_parts_for_sanctuary(resolved_sp)
+            return resolved_sp, None
+
+        canon_state = self.vault_root / "99 - Meta" / "mnemosyne-state"
+        mirror_dir: Optional[Path] = None
+        if self.is_canonical_vault:
+            mirror_dir = (self.repo_root / "state").resolve(strict=False)
+        return canon_state, mirror_dir
 
     @staticmethod
     def _normalize_part(part: str) -> str:
@@ -704,6 +671,9 @@ class VaultGate:
             return resolved
 
         if self._is_subpath(resolved, self.state_dir):
+            return resolved
+
+        if self.mirror_state_dir and self._is_subpath(resolved, self.mirror_state_dir):
             return resolved
 
         if allow_external_io:
@@ -839,7 +809,7 @@ DEFAULT_LEARNER_MODEL: Dict[str, Any] = {
         "decay_notice": "on",
         "relearning": "on",
     },
-    "interests": [],
+    "interests": ["distributed systems", "category theory", "systems engineering"],
     "goals": [],
 }
 
@@ -966,139 +936,20 @@ class LockMgr:
         self.release()
 
 
-class FileLedger:
-    """
-    The default ledger: plain JSON and JSONL files in one folder. mnemosyne_storage.SqlLedger
-    offers the same methods on a database.
-    """
-
-    backend = "files"
-
-    def __init__(self, store: "StateStore") -> None:
-        self.store = store
-        self.root = store.gate.state_dir
-
-    def describe(self) -> Dict[str, Any]:
-        return {"backend": self.backend, "location": str(self.root), "workspace": None}
-
-    def lock(self) -> LockMgr:
-        return LockMgr(self.root / ".mnemosyne.lock", timeout_s=self.store.lock_timeout_s)
-
-    def _path(self, name: str) -> Path:
-        return self.store.gate.validate_path(self.root.joinpath(*name.split("/")), mode="r")
-
-    def prepare(self) -> None:
-        for subdir in ("topics", "receipts"):
-            (self.root / subdir).mkdir(parents=True, exist_ok=True)
-        if not self.has("stash.jsonl"):
-            self.write_log("stash.jsonl", [])
-
-    def names(self) -> List[str]:
-        found = [n for n in ("learner-model.json", "misconceptions.json", "experiments.json", "stash.jsonl") if self.has(n)]
-        for folder, suffix in (("topics", ".json"), ("receipts", ".jsonl")):
-            base = self.root / folder
-            if base.is_dir():
-                found += [
-                    f"{folder}/{p.name}" for p in base.iterdir()
-                    if p.is_file() and p.name.endswith(suffix) and _SLUG_RE.match(p.name[: -len(suffix)])
-                ]
-        return sorted(found)
-
-    def has(self, name: str) -> bool:
-        return self._path(name).exists()
-
-    def read_doc(self, name: str, *, quarantine: bool = True) -> Any:
-        target = self._path(name)
-        try:
-            return json.loads(target.read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            return None
-        except (json.JSONDecodeError, UnicodeDecodeError):
-            if quarantine:
-                self.quarantine_corrupt(target)
-            return None
-
-    def write_doc(self, name: str, obj: Any) -> None:
-        self.store.atomic_write_text(self._path(name), json.dumps(obj, indent=2, ensure_ascii=False) + "\n")
-
-    def read_log(self, name: str, *, strict: bool = False) -> List[Dict[str, Any]]:
-        try:
-            lines = self._path(name).read_text(encoding="utf-8").splitlines()
-        except FileNotFoundError:
-            return []
-        rows: List[Dict[str, Any]] = []
-        for number, line in enumerate(lines, start=1):
-            if not line.strip():
-                continue
-            try:
-                item = json.loads(line)
-            except json.JSONDecodeError:
-                item = None
-            if isinstance(item, dict):
-                rows.append(item)
-            elif strict:
-                raise ConcurrencyOrCorruptionError(f"Line {number} of {name} is not a JSON object.")
-        return rows
-
-    def write_log(self, name: str, rows: Iterable[Dict[str, Any]]) -> None:
-        text = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows)
-        self.store.atomic_write_text(self._path(name), text)
-
-    def append_log(self, name: str, row: Dict[str, Any]) -> None:
-        self.write_log(name, self.read_log(name) + [row])
-
-    @staticmethod
-    def quarantine_corrupt(file_path: Path) -> Optional[Path]:
-        if not file_path.exists():
-            return None
-        q_path = file_path.with_name(f"{file_path.name}.corrupt.{current_date().isoformat()}")
-        try:
-            os.replace(str(file_path), str(q_path))
-            return q_path
-        except OSError:
-            return None
-
-
 class StateStore:
     """
-    The engine's only door to its data. Notes and attachments are files in the vault, written
-    crash-safely (.mnemosyne_tmp_* + fsync + os.replace). The ledger is a FileLedger, or a
-    database ledger when a database URL is given.
+    Crash-safe atomic I/O (.mnemosyne_tmp_* + fsync + os.replace), passive mirror sync,
+    JSON corruption quarantine, and OCC conflict snapshotting.
     """
 
-    def __init__(
-        self,
-        gate: VaultGate,
-        lock_timeout_s: float = LOCK_TIMEOUT_S,
-        database_url: Optional[str] = None,
-        workspace: str = "default",
-    ) -> None:
+    def __init__(self, gate: VaultGate, lock_timeout_s: float = LOCK_TIMEOUT_S) -> None:
         self.gate = gate
         self.state_dir = gate.state_dir
+        self.mirror_dir = gate.mirror_state_dir
         self.lock_timeout_s = lock_timeout_s
-        if database_url:
-            import mnemosyne_storage
 
-            if not _SLUG_RE.match(workspace):
-                raise ValidationError(f"Invalid workspace name {workspace!r}.")
-            if database_url.lower().startswith("sqlite:"):
-                try:
-                    db_file = mnemosyne_storage.SqliteLedger.file_path(database_url)
-                except ValueError as exc:
-                    raise ValidationError(f"Invalid database URL: {exc}.") from exc
-                gate.validate_path(db_file, mode="w", allow_external_io=True)
-            self.ledger: Any = mnemosyne_storage.open_ledger(
-                database_url,
-                workspace,
-                error=StorageError,
-                busy_error=ConcurrencyOrCorruptionError,
-                lock_timeout_s=lock_timeout_s,
-            )
-        else:
-            self.ledger = FileLedger(self)
-
-    def lock(self) -> Any:
-        return self.ledger.lock()
+    def lock(self) -> LockMgr:
+        return LockMgr(self.state_dir / ".mnemosyne.lock", timeout_s=self.lock_timeout_s)
 
     @staticmethod
     def _fsync_dir(dir_path: Path) -> None:
@@ -1179,27 +1030,110 @@ class StateStore:
             raise
         return resolved
 
-    def exists(self, *rel_parts: str) -> bool:
-        return self.ledger.has("/".join(rel_parts))
+    def _mirror_if_needed(self, rel_parts: Sequence[str], content: str) -> None:
+        if self.mirror_dir is None:
+            return
+        try:
+            mirror_target = self.mirror_dir.joinpath(*rel_parts)
+            if mirror_target.resolve(strict=False) == self.state_dir.joinpath(*rel_parts).resolve(strict=False):
+                return
+            self.atomic_write_text(mirror_target, content)
+        except OSError:
+            pass
 
-    def read_json(self, *rel_parts: str, default: Any = None, quarantine: bool = True) -> Any:
-        data = self.ledger.read_doc("/".join(rel_parts), quarantine=quarantine)
-        return default if data is None else data
+    def state_path(self, *parts: str) -> Path:
+        return self.state_dir.joinpath(*parts)
 
-    def write_json(self, obj: Any, *rel_parts: str) -> None:
-        self.ledger.write_doc("/".join(rel_parts), obj)
+    def quarantine_corrupt(self, file_path: Path) -> Optional[Path]:
+        if not file_path.exists():
+            return None
+        q_path = file_path.with_name(f"{file_path.name}.corrupt.{current_date().isoformat()}")
+        try:
+            os.replace(str(file_path), str(q_path))
+            return q_path
+        except OSError:
+            return None
+
+    def read_json(
+        self,
+        *rel_parts: str,
+        default: Any = None,
+        quarantine: bool = True,
+    ) -> Any:
+        target = self.gate.validate_path(self.state_path(*rel_parts), mode="r")
+        if not target.exists():
+            # Fallback to passive mirror if canonical does not exist yet
+            if self.mirror_dir is not None:
+                m_target = self.mirror_dir.joinpath(*rel_parts)
+                if m_target.exists():
+                    target = m_target
+                else:
+                    return default
+            else:
+                return default
+        try:
+            raw = target.read_text(encoding="utf-8")
+            return json.loads(raw)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            if quarantine:
+                self.quarantine_corrupt(target)
+            return default
+        except FileNotFoundError:
+            return default
+
+    def write_json(self, obj: Any, *rel_parts: str) -> Path:
+        text = json.dumps(obj, indent=2, ensure_ascii=False) + "\n"
+        target = self.state_path(*rel_parts)
+        written = self.atomic_write_text(target, text)
+        self._mirror_if_needed(rel_parts, text)
+        return written
 
     def read_jsonl(self, *rel_parts: str) -> List[Dict[str, Any]]:
-        return self.ledger.read_log("/".join(rel_parts))
+        target = self.gate.validate_path(self.state_path(*rel_parts), mode="r")
+        if not target.exists():
+            if self.mirror_dir is not None:
+                m_target = self.mirror_dir.joinpath(*rel_parts)
+                if m_target.exists():
+                    target = m_target
+                else:
+                    return []
+            else:
+                return []
+        rows: List[Dict[str, Any]] = []
+        try:
+            for line in target.read_text(encoding="utf-8").splitlines():
+                s = line.strip()
+                if not s:
+                    continue
+                try:
+                    item = json.loads(s)
+                    if isinstance(item, dict):
+                        rows.append(item)
+                except json.JSONDecodeError:
+                    continue
+        except FileNotFoundError:
+            return []
+        return rows
 
-    def write_jsonl(self, rows: Iterable[Dict[str, Any]], *rel_parts: str) -> None:
-        self.ledger.write_log("/".join(rel_parts), rows)
+    def write_jsonl(self, rows: Iterable[Dict[str, Any]], *rel_parts: str) -> Path:
+        lines = [json.dumps(r, ensure_ascii=False) for r in rows]
+        text = ("\n".join(lines) + "\n") if lines else ""
+        target = self.state_path(*rel_parts)
+        written = self.atomic_write_text(target, text)
+        self._mirror_if_needed(rel_parts, text)
+        return written
 
-    def append_jsonl(self, row: Dict[str, Any], *rel_parts: str) -> None:
-        self.ledger.append_log("/".join(rel_parts), row)
+    def append_jsonl(self, row: Dict[str, Any], *rel_parts: str) -> Path:
+        existing = self.read_jsonl(*rel_parts)
+        existing.append(row)
+        return self.write_jsonl(existing, *rel_parts)
 
     def ensure_initialized(self) -> Dict[str, Any]:
         with self.lock():
+            for subdir in ("topics", "receipts", "conflicts"):
+                self.state_path(subdir).mkdir(parents=True, exist_ok=True)
+                if self.mirror_dir is not None:
+                    (self.mirror_dir / subdir).mkdir(parents=True, exist_ok=True)
             for vault_subdir in (
                 "00 - Maps of Content",
                 "02 - Areas",
@@ -1209,12 +1143,14 @@ class StateStore:
                 "99 - Meta/mnemosyne-state",
             ):
                 (self.gate.vault_root / vault_subdir).mkdir(parents=True, exist_ok=True)
-            self.ledger.prepare()
 
             model = self.load_learner_model(persist=True)
-            for name in ("misconceptions.json", "experiments.json"):
-                if self.read_json(name, quarantine=False) is None:
-                    self.write_json([], name)
+            if not self.state_path("stash.jsonl").exists():
+                self.write_jsonl([], "stash.jsonl")
+            if self.read_json("misconceptions.json", quarantine=False) is None:
+                self.write_json([], "misconceptions.json")
+            if self.read_json("experiments.json", quarantine=False) is None:
+                self.write_json([], "experiments.json")
             return model
 
     def load_learner_model(self, persist: bool = False) -> Dict[str, Any]:
@@ -1229,25 +1165,32 @@ class StateStore:
                     model[k] = v
             if not model.get("created"):
                 model["created"] = current_date().isoformat()
-        if raw is None or (persist and raw != model):
+        if persist or raw is None:
             with self.lock():
                 self.write_json(model, "learner-model.json")
         return model
 
     def list_topic_slugs(self) -> List[str]:
-        return self._slugs("topics/", ".json")
-
-    def list_receipt_slugs(self) -> List[str]:
-        return self._slugs("receipts/", ".jsonl")
-
-    def _slugs(self, prefix: str, suffix: str) -> List[str]:
-        return sorted(
-            n[len(prefix): -len(suffix)] for n in self.ledger.names() if n.startswith(prefix) and n.endswith(suffix)
-        )
+        t_dir = self.state_path("topics")
+        slugs: Set[str] = set()
+        if t_dir.is_dir():
+            for p in t_dir.iterdir():
+                if p.is_file() and p.name.endswith(".json") and not p.name.startswith("."):
+                    stem = p.name[:-5]
+                    if _SLUG_RE.match(stem):
+                        slugs.add(stem)
+        if self.mirror_dir is not None and (self.mirror_dir / "topics").is_dir():
+            for p in (self.mirror_dir / "topics").iterdir():
+                if p.is_file() and p.name.endswith(".json") and not p.name.startswith("."):
+                    stem = p.name[:-5]
+                    if _SLUG_RE.match(stem):
+                        slugs.add(stem)
+        return sorted(slugs)
 
     def load_topic(self, slug: str) -> Dict[str, Any]:
         self.gate.validate_slug(slug, "topic")
-        existed = self.exists("topics", f"{slug}.json")
+        t_path = self.state_path("topics", f"{slug}.json")
+        existed = t_path.exists()
         data = self.read_json("topics", f"{slug}.json")
         if data is None:
             if existed:
@@ -1259,17 +1202,18 @@ class StateStore:
             raise ConcurrencyOrCorruptionError(f"Topic {slug!r} has non-object root structure.")
         return DAGEngine.normalize_topic_shape(data, default_slug=slug)
 
-    def save_topic(self, topic_data: Dict[str, Any]) -> None:
+    def save_topic(self, topic_data: Dict[str, Any]) -> Path:
         slug = self.gate.validate_slug(topic_data.get("slug") or topic_data.get("topic"), "topic")
         topic_data["slug"] = slug
         topic_data["updated"] = current_date().isoformat()
-        self.write_json(topic_data, "topics", f"{slug}.json")
+        return self.write_json(topic_data, "topics", f"{slug}.json")
 
     def snapshot_conflict(self, slug: str, node_id: str, existing_content: str) -> str:
         ts_compact = current_iso_timestamp().replace("-", "").replace(":", "")
         fname = f"{slug}--{node_id}--{ts_compact}.md"
-        # A copy of a note, so it stays a file beside the notes whatever holds the ledger
-        self.atomic_write_text(self.state_dir / "conflicts" / fname, existing_content)
+        rel = ("conflicts", fname)
+        self.atomic_write_text(self.state_path(*rel), existing_content)
+        self._mirror_if_needed(rel, existing_content)
         return f"99 - Meta/mnemosyne-state/conflicts/{fname}"
 
 
@@ -1278,7 +1222,24 @@ class StateStore:
 # ==============================================================================
 
 NODE_KINDS_ALLOWED: Tuple[str, ...] = ("concept", "procedure", "fact")
-NOTE_TARGETS_ALLOWED: Tuple[str, ...] = ("04 - Permanent", "02 - Areas")
+TOPIC_ROOTS: Tuple[str, ...] = ("02 - Areas", "04 - Permanent")
+WORLD_FOLDER = "00 - Maps of Content"
+
+
+def topic_folder(topic: Dict[str, Any]) -> str:
+    """
+    The one folder that holds everything Mnemosyne writes about a topic: its map, its canvas, one note per
+    learned idea and their drawings. `folder` of the topic, else `02 - Areas/<Domain>/<Title>`.
+    """
+    own = topic.get("folder")
+    if own:
+        return str(own).strip("/")
+    clean = VaultGate.sanitize_title
+    return f"02 - Areas/{clean(topic.get('domain') or 'General')}/{clean(topic.get('title') or topic['slug'])}"
+
+
+def topic_note(topic: Dict[str, Any], node: Dict[str, Any]) -> str:
+    return f"{topic_folder(topic)}/{VaultGate.sanitize_title(node.get('title') or node['id'])}.md"
 PREREQ_PROPAGATION_WEIGHT: float = 0.5
 
 _STOPWORDS: Set[str] = {
@@ -1302,6 +1263,32 @@ class DAGEngine:
     def _content_tokens(text: str) -> List[str]:
         words = re.findall(r"[a-z0-9]+", text.lower())
         return [w for w in words if len(w) > 2 and w not in _STOPWORDS]
+
+    @staticmethod
+    def lesson_problems(lesson: Any) -> List[str]:
+        """
+        A lesson teaches the idea before its question is asked: `problem` and `guess` (what the learner
+        tries first), `hint`, `idea`, `why`, `examples` of {show, say}, `exercise` {ask, hint, answer} and
+        `drawing`, an SVG. Only `problem`, `guess` and `idea` are required.
+        """
+        if lesson is None:
+            return []
+        if not isinstance(lesson, dict):
+            return ["must be an object."]
+        def text(value: Any) -> bool:
+            return isinstance(value, str) and bool(value.strip())
+        problems = [f"'{key}' is missing." for key in ("problem", "guess", "idea") if not text(lesson.get(key))]
+        problems += [f"'{key}' must be a text." for key in ("hint", "why") if lesson.get(key) is not None and not text(lesson[key])]
+        examples = lesson.get("examples") or []
+        if not isinstance(examples, list) or not all(isinstance(e, dict) and text(e.get("show")) and text(e.get("say")) for e in examples):
+            problems.append("'examples' must be a list of {show, say}.")
+        exercise = lesson.get("exercise")
+        if exercise is not None and not (isinstance(exercise, dict) and text(exercise.get("ask")) and text(exercise.get("answer"))):
+            problems.append("'exercise' needs 'ask' and 'answer'.")
+        drawing = lesson.get("drawing")
+        if drawing is not None and not (isinstance(drawing, str) and drawing.lstrip().startswith("<svg")):
+            problems.append("'drawing' must be an SVG.")
+        return problems
 
     @classmethod
     def check_stem_mirroring(cls, probe: str, rubric: Sequence[str]) -> List[Dict[str, Any]]:
@@ -1366,7 +1353,7 @@ class DAGEngine:
         out["slug"] = slug
         out.setdefault("title", slug.replace("-", " ").title())
         out.setdefault("domain", "General")
-        out.setdefault("note_target", "04 - Permanent")
+        out.pop("note_target", None)  # before each topic had its own folder
         out.setdefault("goal", f"Master {out['title']} from first principles")
         out.setdefault("created", current_date().isoformat())
         out.setdefault("updated", current_date().isoformat())
@@ -1435,11 +1422,14 @@ class DAGEngine:
         topic = cls.normalize_topic_shape(raw_topic)
         errors: List[str] = []
 
-        note_target = topic.get("note_target", "04 - Permanent")
-        if note_target not in NOTE_TARGETS_ALLOWED:
-            errors.append(
-                f"Invalid note_target {note_target!r}; must be one of {NOTE_TARGETS_ALLOWED}."
-            )
+        folder = topic.get("folder")
+        if folder is not None and not (
+            isinstance(folder, str)
+            and len(folder.split("/")) > 1
+            and folder.split("/")[0] in TOPIC_ROOTS
+            and all(part.strip() and part.strip(".") for part in folder.split("/"))
+        ):
+            errors.append(f"Invalid folder {folder!r}; it must be a folder inside one of {TOPIC_ROOTS}.")
 
         nodes: List[Dict[str, Any]] = topic["nodes"]
         if not nodes:
@@ -1497,6 +1487,32 @@ class DAGEngine:
                 mirrors = cls.check_stem_mirroring(probe, rubric)
                 for m in mirrors:
                     errors.append(f"Node {nid!r}: {m['message']}")
+
+            errors.extend(f"Node {nid!r} lesson: {problem}" for problem in cls.lesson_problems(nd.get("lesson")))
+
+            harder = nd.get("transfer_probes")
+            if harder is not None and not isinstance(harder, list):
+                errors.append(f"Node {nid!r} 'transfer_probes' must be a list.")
+                harder = None
+            asked_already = {probe}
+            for pos, q in enumerate(harder or [], start=1):
+                label = f"Node {nid!r} transfer_probes[{pos}]"
+                q_probe = q.get("probe") if isinstance(q, dict) else None
+                q_rubric = q.get("rubric") if isinstance(q, dict) else None
+                if not isinstance(q_probe, str) or not q_probe.strip():
+                    errors.append(f"{label} is missing required non-empty 'probe'.")
+                    continue
+                if q_probe in asked_already:
+                    errors.append(f"{label} repeats a question of the same node.")
+                asked_already.add(q_probe)
+                if q.get("level") is not None and q["level"] not in QUESTION_LEVELS:
+                    errors.append(f"{label} has an unknown 'level' {q['level']!r}; allowed: {QUESTION_LEVELS}.")
+                if not isinstance(q_rubric, list) or not q_rubric or not all(
+                    isinstance(c, str) and c.strip() for c in q_rubric
+                ):
+                    errors.append(f"{label} must have its own non-empty 'rubric' list of non-empty strings.")
+                elif strict_stem_mirror:
+                    errors.extend(f"{label}: {m['message']}" for m in cls.check_stem_mirroring(q_probe, q_rubric))
 
         # Check dangling prerequisites and build adjacency list for Kahn's O(V+E) topological sort
         in_degree: Dict[str, int] = {nid: 0 for nid in by_id}
@@ -1599,48 +1615,20 @@ class DAGEngine:
         return list(candidates)
 
     @staticmethod
-    def is_node_attempted(node: Dict[str, Any]) -> bool:
-        """Answered or opened at least once. Says nothing about how well: see is_node_learned."""
+    def is_node_credited(node: Dict[str, Any]) -> bool:
         state = node.get("state", "new")
         fsrs = node.get("fsrs") or {}
         reps = int(as_finite_float(fsrs.get("reps"), 0.0) or 0)
         return state in ("learning", "review", "mastered") or reps > 0
 
     @staticmethod
-    def is_node_learned(node: Dict[str, Any]) -> bool:
-        """True only while the node's last blind-graded recall stands at score >= 3."""
-        return node.get("state") in ("review", "mastered")
-
-    @staticmethod
-    def is_node_provisional(node: Dict[str, Any]) -> bool:
-        """Passed a frontier probe (or sits below one that was passed) but not blind-graded yet."""
-        return isinstance(node.get("provisional"), dict)
-
-    @classmethod
-    def unlocks_dependents(cls, node: Dict[str, Any]) -> bool:
-        return cls.is_node_learned(node) or cls.is_node_provisional(node)
-
-    @staticmethod
-    def next_node_state(prev_state: Any, score: int, *, blind: bool) -> str:
+    def is_node_passed(node: Dict[str, Any]) -> bool:
         """
-        The single mastery rule: only a blind score >= 3 earns 'review' (learned). A partial
-        recall or a self-rated review (Obsidian SR, Anki) can keep that state, never earn it.
+        True once the learner has answered this node right. A node that was only tried is credited
+        (it has a schedule) but not passed. Passing is never taken back: forgetting a node later
+        brings it back for review, it does not close the ideas that were already opened.
         """
-        if score <= 1:
-            return "learning"
-        if blind and score >= 3:
-            return "review"
-        return "review" if prev_state in ("review", "mastered") else "learning"
-
-    @classmethod
-    def due_date(cls, node: Dict[str, Any]) -> Optional[str]:
-        """When the node next needs an answer, including the first blind check of a provisional node."""
-        due = (node.get("fsrs") or {}).get("due")
-        if due and cls.is_node_attempted(node):
-            return str(due)
-        if cls.is_node_provisional(node):
-            return node["provisional"].get("due")
-        return None
+        return bool((node.get("recall") or {}).get("first")) or node.get("state") in ("review", "mastered")
 
     @classmethod
     def are_prerequisites_met(
@@ -1649,7 +1637,7 @@ class DAGEngine:
         reqs = node.get("edges", {}).get("requires", [])
         for r in reqs:
             parent = by_id.get(r)
-            if parent and not parent.get("archived") and not cls.unlocks_dependents(parent):
+            if parent and not parent.get("archived") and not cls.is_node_passed(parent):
                 return False
         return True
 
@@ -1721,9 +1709,9 @@ class DAGEngine:
                 for req in by_id[curr].get("edges", {}).get("requires", []):
                     if req in by_id and req not in visited:
                         queue.append(req)
-            sub_ids = [nd["id"] for nd in nodes if nd["id"] in visited and not cls.unlocks_dependents(nd)]
+            sub_ids = [nd["id"] for nd in nodes if nd["id"] in visited and not cls.is_node_passed(nd)]
         else:
-            sub_ids = [nd["id"] for nd in nodes if not cls.unlocks_dependents(nd)]
+            sub_ids = [nd["id"] for nd in nodes if not cls.is_node_passed(nd)]
 
         if not sub_ids:
             return []
@@ -1939,9 +1927,9 @@ class DAGEngine:
         if passed:
             state["floor_idx"] = max(int(state.get("floor_idx", -1)), idx)
             state["probe_bounds"] = [max(low, idx + 1), high]
-            # Credit node_id and its ancestors on the chain, unless blind evidence already exists
+            # Credit node_id and all ancestors on the chain up to idx
             for c_nid in chain[: idx + 1]:
-                if not cls.is_node_attempted(by_id[c_nid]) and not cls.is_node_provisional(by_id[c_nid]):
+                if not cls.is_node_passed(by_id[c_nid]):
                     credited_nodes.append(c_nid)
         else:
             state["ceiling_idx"] = min(int(state.get("ceiling_idx", len(chain))), idx)
@@ -1965,7 +1953,6 @@ DEFAULT_W: Tuple[float, ...] = (
 FSRS_DECAY: float = -0.5
 FSRS_FACTOR: float = 19.0 / 81.0
 RETENTION_DEFAULT: float = 0.90
-SELF_RATED_SOURCES: Tuple[str, ...] = ("obsidian-sr", "anki")
 RETENTION_MIN: float = 0.70
 RETENTION_MAX: float = 0.97
 MULTIPLIER_MIN: float = 0.50
@@ -2372,6 +2359,8 @@ class FSRSEngine:
                 rating_name = str(row.get("rating") or "good").lower()
                 g = int(row.get("score") or RATING_TO_G.get(rating_name, 3))
                 g = max(1, min(4, g))
+                if row.get("kind") == "transfer" and g == 1:
+                    continue  # a missed harder question is not a forgotten idea
                 elapsed = max(1, (dt - prev_dt).days) if (dt and prev_dt) else 1
                 if dt:
                     prev_dt = dt
@@ -2442,6 +2431,201 @@ class FSRSEngine:
 
 
 # ==============================================================================
+# SECTION 4b — PROGRESS (WHAT ONE GRADED ANSWER CHANGES ON A NODE)
+# ==============================================================================
+
+# For a harder question that was written without criteria of its own. The assessor also gets the claim.
+TRANSFER_RUBRIC: Tuple[str, ...] = (
+    "Gives a correct answer to what this question asks, in its own situation.",
+    "Supports the answer with the idea stated in `claim`, applied to this situation.",
+)
+
+# What a harder question asks of the learner, in the order they are reached. The plain question comes
+# before both: it asks to explain the idea.
+QUESTION_LEVELS: Tuple[str, ...] = ("use", "judge")
+# While a level is still open the next review comes within this many days, however strong the memory is
+NEXT_LEVEL_DAYS = 7
+
+
+class Progress:
+    """
+    The memory of an idea and the harder questions about it are tracked apart:
+      - node["fsrs"] and node["recall"] follow the idea itself. `first` is the day it was first
+        answered right, `later` the first later day it was remembered again;
+      - node["transfer"] follows the harder questions: whose turn it is and how they went, and in
+        `levels` the day each level was first answered right.
+    """
+
+    @staticmethod
+    def transfer_questions(node: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """All harder questions of a node: `transfer_probes`, and the older single `transfer_probe`."""
+        listed = [q for q in node.get("transfer_probes") or [] if isinstance(q, dict) and q.get("probe")]
+        single = node.get("transfer_probe")
+        if isinstance(single, str) and single.strip() and all(q["probe"] != single for q in listed):
+            listed.insert(0, {"probe": single, "rubric": list(TRANSFER_RUBRIC)})
+        return listed
+
+    @classmethod
+    def find_transfer(cls, node: Dict[str, Any], probe: Any) -> Optional[int]:
+        return next((i for i, q in enumerate(cls.transfer_questions(node)) if q["probe"] == probe), None)
+
+    @staticmethod
+    def _mark(probe: str) -> str:
+        return hashlib.sha256(probe.encode("utf-8")).hexdigest()[:8]
+
+    @classmethod
+    def next_question(cls, node: Dict[str, Any]) -> Dict[str, Any]:
+        """
+        The question for a due node. An idea with questions for a level climbs first: explained right,
+        then used right, then judged right, one step per review. Once the memory holds, the harder questions take turns and the
+        plain one closes the round, so two reviews in a row never ask the same thing. After a missed
+        harder question the plain one comes first: it tells whether the idea itself was forgotten.
+        """
+        fsrs = FSRSState.from_dict(node.get("fsrs"))
+        harder = cls.transfer_questions(node)
+        track = node.get("transfer") or {}
+        turn = int(track.get("turn") or 0)
+        seen = track.get("seen") or []
+        plain = {"action": "review", "probe": node.get("probe")}
+        if track.get("recheck"):
+            return plain
+        level = cls.next_level(node)
+        if level:
+            if node.get("state") not in ("review", "mastered"):
+                return plain
+            # One that was not asked yet, or else the one that was asked longest ago
+            at_level = [i for i, q in enumerate(harder) if q.get("level") == level]
+            pick = min(at_level, key=lambda i: (cls._mark(harder[i]["probe"]) in seen, (i - turn) % len(harder)))
+        else:
+            holds = (fsrs.s is not None and fsrs.s >= 21.0) or (fsrs.reps >= 3 and fsrs.lapses == 0)
+            if not holds or turn >= len(harder):
+                return plain
+            pick = turn
+        asked = harder[pick]
+        return {
+            "action": "transfer",
+            "probe": asked["probe"],
+            "seen_before": cls._mark(asked["probe"]) in seen,
+            **({"level": asked["level"]} if asked.get("level") else {}),
+        }
+
+    @classmethod
+    def levels(cls, node: Dict[str, Any]) -> Dict[str, bool]:
+        """Which levels of an idea were answered right. Empty when it has no questions for a level."""
+        has = {q.get("level") for q in cls.transfer_questions(node)}
+        right = (node.get("transfer") or {}).get("levels") or {}
+        steps = {level: level in right for level in QUESTION_LEVELS if level in has}
+        return {"explain": DAGEngine.is_node_passed(node), **steps} if steps else {}
+
+    @classmethod
+    def next_level(cls, node: Dict[str, Any]) -> Optional[str]:
+        """The first of the harder levels that was not answered right yet."""
+        return next((level for level, right in cls.levels(node).items() if level != "explain" and not right), None)
+
+    @classmethod
+    def level_of(cls, node: Dict[str, Any], probe: Any) -> Optional[str]:
+        """The level of a question, or None for an idea without levels."""
+        place = cls.find_transfer(node, probe)
+        if place is not None:
+            return cls.transfer_questions(node)[place].get("level")
+        return "explain" if cls.levels(node) and probe == node.get("probe") else None
+
+    @classmethod
+    def settle(
+        cls,
+        node: Dict[str, Any],
+        g: int,
+        on_date: date,
+        *,
+        kind: str = "review",
+        probe: Optional[str] = None,
+        captured_at: Optional[str] = None,
+        error_class: Optional[str] = None,
+        **schedule: Any,
+    ) -> Tuple[Dict[str, Any], int]:
+        """Applies one graded answer to `node`. Every source of answers goes through here."""
+        before = FSRSState.from_dict(node.get("fsrs"))
+        was_passed = DAGEngine.is_node_passed(node)
+        after, transition, eff_g = FSRSEngine.apply_rating(
+            before,
+            g,
+            on_date,
+            is_threshold=bool(node.get("threshold")),
+            node_kind=str(node.get("kind") or "concept"),
+            error_class=error_class,
+            **schedule,
+        )
+        # A missed harder question says nothing certain about the idea itself. Its memory stays as
+        # it was, and the plain question is asked on the next day to find out.
+        held = kind == "transfer" and eff_g == 1 and was_passed and before.s is not None
+        if held:
+            after = replace(before, due=(on_date + timedelta(days=1)).isoformat())
+            transition = {
+                **transition,
+                "s_after": transition["s_before"],
+                "d_after": transition["d_before"],
+                "interval_days": 1,
+                "dose_capped": False,
+                "held": True,
+            }
+        node["fsrs"] = after.to_dict()
+
+        if not held:
+            if eff_g >= 3 or (eff_g == 2 and node.get("state") in ("review", "mastered")):
+                node["state"] = "review"
+            else:
+                node["state"] = "learning"
+
+        recall = dict(node.get("recall") or {})
+        if was_passed and not recall.get("first"):
+            # Learned before these dates were kept
+            recall["first"] = before.last or on_date.isoformat()
+        if eff_g >= 3:
+            day = (local_day(captured_at) or on_date).isoformat()
+            if not recall.get("first"):
+                recall["first"] = day
+            elif not recall.get("later") and day > recall["first"]:
+                recall["later"] = day
+        if recall:
+            node["recall"] = recall
+
+        harder = cls.transfer_questions(node)
+        track = dict(node.get("transfer") or {})
+        if kind == "transfer":
+            place = cls.find_transfer(node, probe)
+            if place is not None:
+                track["turn"] = place + 1
+                level = harder[place].get("level")
+                if level and eff_g >= 3:
+                    track["levels"] = {level: (local_day(captured_at) or on_date).isoformat(), **(track.get("levels") or {})}
+            if probe:
+                track["seen"] = sorted({*(track.get("seen") or []), cls._mark(probe)})
+            track["asked"] = int(track.get("asked") or 0) + 1
+            track["passed"] = int(track.get("passed") or 0) + (1 if eff_g >= 3 else 0)
+            track["last_score"] = eff_g
+            track["recheck"] = held
+        elif track:
+            track["recheck"] = False
+            if int(track.get("turn") or 0) >= len(harder):
+                track["turn"] = 0
+        if track:
+            node["transfer"] = track
+        if cls.next_level(node) and after.interval > NEXT_LEVEL_DAYS and not held:
+            due = (on_date + timedelta(days=NEXT_LEVEL_DAYS)).isoformat()
+            node["fsrs"] = replace(after, due=due, interval=NEXT_LEVEL_DAYS).to_dict()
+            transition = {**transition, "interval_days": NEXT_LEVEL_DAYS}
+        return transition, eff_g
+
+    @staticmethod
+    def latest_answers(receipts: Iterable[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+        """The last receipt of each node about the idea itself; notes quote it as the learner's own words."""
+        return {
+            r["node"]: r for r in receipts
+            if isinstance(r.get("node"), str) and r.get("kind") != "transfer"
+        }
+
+
+# ==============================================================================
 # SECTION 5 — STASHENGINE (CLAIM-CHECK & ZERO-CONTEXT ISOLATION)
 # ==============================================================================
 
@@ -2500,6 +2684,18 @@ class StashEngine:
         claim = raw.get("claim") if raw.get("claim") is not None else node_obj.get("claim")
         probe = raw.get("probe") if raw.get("probe") is not None else node_obj.get("probe")
         rubric_raw = raw.get("rubric") if raw.get("rubric") is not None else node_obj.get("rubric")
+
+        # A harder question is graded by its own criteria, also when the caller sent the node's
+        harder = Progress.transfer_questions(node_obj)
+        if event_kind == "transfer" and raw.get("probe") is None and harder:
+            asked = Progress.next_question(node_obj)
+            turn = int((node_obj.get("transfer") or {}).get("turn") or 0)
+            probe = asked["probe"] if asked["action"] == "transfer" else harder[turn % len(harder)]["probe"]
+        place = Progress.find_transfer(node_obj, probe)
+        if place is not None and event_kind == "review":
+            event_kind = "transfer"
+        if (place is not None or event_kind == "transfer") and rubric_raw == node_obj.get("rubric"):
+            rubric_raw = list(harder[place]["rubric"] if place is not None else TRANSFER_RUBRIC)
 
         if not isinstance(claim, str) or not claim.strip():
             raise ValidationError(f"Stash item for {topic}/{node} missing non-empty 'claim'.")
@@ -3463,6 +3659,9 @@ class MDCompiler:
         prod_clean = cls.neutralize_markdown_injections(prod_raw).replace("\n", "\n> ")
 
         # Visual Model
+        if node.get("lesson"):
+            return cls.render_lesson(topic, node, req_links if reqs else "", moc_title, prod_clean if latest_receipt else "", rec_ts)
+
         viz_lines: List[str] = ["## Visual Model"]
         mermaid_code = node.get("mermaid_block")
         if isinstance(mermaid_code, str) and mermaid_code.strip():
@@ -3506,20 +3705,39 @@ class MDCompiler:
         return "\n\n".join(sections)
 
     @classmethod
+    def render_lesson(cls, topic: Dict[str, Any], node: Dict[str, Any], builds_on: str, map_title: str, words: str, day: str) -> str:
+        """The lesson as a note to read again: the idea, its drawing, examples, the reason, an exercise."""
+        def clean(text: Any, quoted: bool = False) -> str:
+            out = cls.neutralize_markdown_injections(str(text or "").strip())
+            return out.replace("\n", "\n> ") if quoted else out
+        lesson = node["lesson"]
+        parts = [f"> [!abstract] The idea\n> {clean(lesson['idea'], True)}"]
+        if lesson.get("drawing"):
+            parts.append(f"![[{topic_folder(topic)}/drawings/{VaultGate.sanitize_title(node.get('title') or node['id'])}.svg]]")
+        elif node.get("mermaid_block"):
+            parts.append(f"```mermaid\n{clean(node['mermaid_block'])}\n```")
+        if lesson.get("examples"):
+            cell = lambda text: clean(text).replace("|", "\\|").replace("\n", " ")
+            rows = [f"| {cell(e['show'])} | {cell(e['say'])} |" for e in lesson["examples"]]
+            parts.append("## Examples\n\n" + "\n".join(["| | |", "| :--- | :--- |", *rows]))
+        if lesson.get("why"):
+            parts.append(f"## Why it is like this\n\n{clean(lesson['why'])}")
+        exercise = lesson.get("exercise")
+        if exercise:
+            parts.append(f"## Try it\n\n{clean(exercise['ask'])}\n\n> [!success]- Answer\n> {clean(exercise['answer'], True)}")
+        if words:
+            parts.append(f"> [!quote] In my own words ({day})\n> {words}")
+        parts.append((f"**Builds on:** {builds_on}\n" if builds_on else "") + f"**Map:** [[{map_title}]]")
+        return "\n\n".join(parts)
+
+    @classmethod
     def is_node_graduated(
         cls,
         node: Dict[str, Any],
-        abs_perm_path: Optional[Path] = None,
     ) -> bool:
-        """A learned node graduates; a note that already graduated stays permanent through later lapses."""
+        """Remembered again on a later day than the first right answer. A permanent note stays permanent."""
         obs_prev = node.get("obsidian") or {}
-        return bool(
-            DAGEngine.is_node_learned(node)
-            or (
-                obs_prev.get("status") == "permanent"
-                and (abs_perm_path is None or abs_perm_path.exists())
-            )
-        )
+        return bool((node.get("recall") or {}).get("later") or obs_prev.get("status") == "permanent")
 
     @classmethod
     def compile_note(
@@ -3532,50 +3750,18 @@ class MDCompiler:
         by_id: Dict[str, Dict[str, Any]],
     ) -> NoteEnvelope:
         """
-        Compiles a single node into either:
-          - Fleeting stage: 05 - Fleeting/mnemosyne/<Sanitized Topic>/<Sanitized Node Title>.md (status: "fleeting")
-            when unmastered (fsrs.state in ("new", "learning", "relearning") and not yet graduated).
-          - Permanent stage: 04 - Permanent/ or 02 - Areas/<Domain>/ (status: "permanent")
-            once learned (a blind score >= 3), migrating user prose
-            and custom YAML properties from any prior fleeting draft and unlinking the obsolete draft.
+        Compiles one node into `<topic folder>/<title>.md`. Its status is "fleeting" until the idea was
+        remembered on a later day than the first right answer, then "permanent" (see `is_node_graduated`).
+        When the title or the folder changed, the user's own text and properties move to the new note.
         """
         slug = topic["slug"]
         nid = node["id"]
-        topic_title = topic.get("title") or slug
-        sanitized_topic = VaultGate.sanitize_title(topic_title)
-        sanitized_title = VaultGate.sanitize_title(node.get("title") or nid)
-
-        rel_fleeting_path = f"05 - Fleeting/mnemosyne/{sanitized_topic}/{sanitized_title}.md"
-        abs_fleeting_path = store.gate.validate_path(
-            store.gate.vault_root / rel_fleeting_path,
-            mode="w",
-            require_in_vault=True,
-        )
-
-        note_target = topic.get("note_target", "04 - Permanent")
-        if note_target == "02 - Areas":
-            domain_dir = VaultGate.sanitize_title(topic.get("domain") or "General")
-            rel_perm_path = f"02 - Areas/{domain_dir}/{sanitized_title}.md"
-        else:
-            rel_perm_path = f"04 - Permanent/{sanitized_title}.md"
-
-        abs_perm_path = store.gate.validate_path(
-            store.gate.vault_root / rel_perm_path,
-            mode="w",
-            require_in_vault=True,
-        )
+        rel_note_path = topic_note(topic, node)
+        abs_note_path = store.gate.validate_path(store.gate.vault_root / rel_note_path, mode="w", require_in_vault=True)
 
         obs_prev = node.get("obsidian") or {}
-        is_graduated = cls.is_node_graduated(node, abs_perm_path)
-
-        if is_graduated:
-            note_status = "permanent"
-            rel_note_path = rel_perm_path
-            abs_note_path = abs_perm_path
-        else:
-            note_status = "fleeting"
-            rel_note_path = rel_fleeting_path
-            abs_note_path = abs_fleeting_path
+        is_graduated = cls.is_node_graduated(node)
+        note_status = "permanent" if is_graduated else "fleeting"
 
         inner_managed = cls.render_managed_inner_block(
             topic, node, latest_receipt, node_misconceptions, by_id
@@ -3626,25 +3812,16 @@ class MDCompiler:
         existing_spans: Optional[List[Tuple[str, str]]] = None
         existing_parsed: Optional[Dict[str, Any]] = None
 
-        # Check existing target file OR fleeting draft to migrate on graduation
-        prev_fleeting_rel = obs_prev.get("fleeting_path") or rel_fleeting_path
-        abs_prev_fleeting = store.gate.validate_path(
-            store.gate.vault_root / prev_fleeting_rel,
-            mode="w",
-            require_in_vault=True,
-        )
+        abs_earlier = [
+            store.gate.validate_path(store.gate.vault_root / rel, mode="w", require_in_vault=True)
+            for rel in (obs_prev.get("note_path"), obs_prev.get("fleeting_path"))
+            if isinstance(rel, str) and rel and rel != rel_note_path
+        ]
+        abs_moved = next((path for path in abs_earlier if path.exists()), None)
 
-        abs_demoted: Optional[Path] = None
-        moved_from_demoted = False
-        if not is_graduated and isinstance(obs_prev.get("demoted_from"), str):
-            abs_demoted = store.gate.validate_path(
-                store.gate.vault_root / obs_prev["demoted_from"],
-                mode="w",
-                require_in_vault=True,
-            )
-
-        if abs_note_path.exists():
-            existing_raw = abs_note_path.read_text(encoding="utf-8")
+        source = abs_note_path if abs_note_path.exists() else abs_moved
+        if source is not None:
+            existing_raw = source.read_text(encoding="utf-8")
             # Raises ConcurrencyOrCorruptionError (Exit Code 3) if YAML or markers are corrupted
             existing_spans, existing_parsed, rest_body = cls.parse_frontmatter_spans(existing_raw)
             prefix, existing_inner, suffix = cls.split_managed_body(rest_body)
@@ -3653,35 +3830,16 @@ class MDCompiler:
             recorded_hash = obs_prev.get("body_hash") or existing_parsed.get("mnemosyne_body_hash")
             if recorded_hash and disk_inner_hash != recorded_hash:
                 conflict_snapshot = store.snapshot_conflict(slug, nid, existing_raw)
-        elif is_graduated and abs_prev_fleeting.exists():
-            # Graduation migration: migrate user prose & custom YAML spans from fleeting draft
-            fleeting_raw = abs_prev_fleeting.read_text(encoding="utf-8")
-            existing_spans, existing_parsed, rest_body = cls.parse_frontmatter_spans(fleeting_raw)
-            prefix, existing_inner, suffix = cls.split_managed_body(rest_body)
-
-            disk_inner_hash = cls.compute_body_hash(existing_inner)
-            recorded_hash = obs_prev.get("body_hash") or existing_parsed.get("mnemosyne_body_hash")
-            if recorded_hash and disk_inner_hash != recorded_hash:
-                conflict_snapshot = store.snapshot_conflict(slug, nid, fleeting_raw)
-            # Remove "fleeting" tag from migrated tags so permanent note has clean "review" tag
-            if isinstance(existing_parsed.get("tags"), list):
+            if source is abs_moved:
+                old_title, new_title = existing_parsed.get("title"), node.get("title") or nid
+                prefix = prefix.replace(f"# {old_title}\n", f"# {new_title}\n", 1)
+            if is_graduated and isinstance(existing_parsed.get("tags"), list):
                 existing_parsed["tags"] = [t for t in existing_parsed["tags"] if str(t).lstrip("#").strip() != "fleeting"]
-        elif abs_demoted is not None and abs_demoted.exists():
-            # doctor --repair found this note was never earned: move it back with the user's prose intact
-            moved_from_demoted = True
-            demoted_raw = abs_demoted.read_text(encoding="utf-8")
-            existing_spans, existing_parsed, rest_body = cls.parse_frontmatter_spans(demoted_raw)
-            prefix, existing_inner, suffix = cls.split_managed_body(rest_body)
-            recorded_hash = obs_prev.get("body_hash") or existing_parsed.get("mnemosyne_body_hash")
-            if recorded_hash and cls.compute_body_hash(existing_inner) != recorded_hash:
-                conflict_snapshot = store.snapshot_conflict(slug, nid, demoted_raw)
-            if isinstance(existing_parsed.get("tags"), list):
-                existing_parsed["tags"] = [t for t in existing_parsed["tags"] if str(t).lstrip("#").strip() != "review"]
         else:
             prefix = f"\n# {node.get('title') or nid}\n\n"
             suffix = (
-                "\n\n## Personal Notes & Further Connections\n"
-                "(User-owned freeform Zettelkasten area — never modified or overwritten by `mnemosyne.py synthesize`.)\n"
+                "\n\n## My notes\n"
+                "(This part is yours. Mnemosyne never changes it.)\n"
             )
 
         frontmatter_str = cls.patch_frontmatter(
@@ -3726,19 +3884,14 @@ class MDCompiler:
         store.atomic_write_text(abs_note_path, full_markdown, require_in_vault=True)
         st_after = abs_note_path.stat()
 
-        # If graduated to permanent, unlink obsolete fleeting draft so there is never a duplicate
-        if is_graduated:
-            for fl_candidate in {abs_fleeting_path, abs_prev_fleeting}:
-                if fl_candidate.exists() and fl_candidate != abs_note_path:
-                    try:
-                        fl_candidate.unlink()
-                    except OSError:
-                        pass
-        elif abs_demoted is not None and moved_from_demoted and abs_demoted != abs_note_path:
-            try:
-                abs_demoted.unlink()
-            except OSError:
-                pass
+        drawing = (node.get("lesson") or {}).get("drawing")
+        if drawing:
+            # With its own background, because a drawing has light lines and the vault may be light too
+            backed = re.sub(r"(<svg\b[^>]*>)", r"\1<rect width='100%' height='100%' rx='6' fill='#101722'/>", drawing, count=1)
+            store.atomic_write_text(abs_note_path.parent / "drawings" / f"{abs_note_path.stem}.svg", backed, require_in_vault=True)
+        if abs_moved is not None:
+            for left in (abs_moved, abs_moved.parent / "drawings" / f"{abs_moved.stem}.svg"):
+                left.unlink(missing_ok=True)
 
         envelope = NoteEnvelope(
             note_path=rel_note_path,
@@ -3746,7 +3899,6 @@ class MDCompiler:
             st_mtime_ns=st_after.st_mtime_ns,
             st_size=st_after.st_size,
             status=note_status,
-            fleeting_path=rel_fleeting_path if not is_graduated else None,
             anki_note_id=int(anki_note_id_val) if anki_note_id_val is not None else None,
             anki_card_id=int(anki_card_id_val) if anki_card_id_val is not None else None,
             last_anki_revlog_id=int(last_anki_revlog_val) if last_anki_revlog_val is not None else None,
@@ -3762,14 +3914,14 @@ class MDCompiler:
         topic: Dict[str, Any],
     ) -> Path:
         """
-        FR-08: Generates and updates 00 - Maps of Content/<Sanitized Topic> MoC.md
+        FR-08: Generates and updates <topic folder>/<Sanitized Topic> MoC.md
         with Mermaid DAG (`flowchart TD`), mastery badges (✅, 🔄, 🔒), stability S,
         due date, and Obsidian wikilinks. Preserves user prose outside markers.
         """
         slug = topic["slug"]
         topic_title = topic.get("title") or slug
         sanitized_topic = VaultGate.sanitize_title(topic_title)
-        rel_moc = f"00 - Maps of Content/{sanitized_topic} MoC.md"
+        rel_moc = f"{topic_folder(topic)}/{sanitized_topic} MoC.md"
         abs_moc = store.gate.validate_path(
             store.gate.vault_root / rel_moc,
             mode="w",
@@ -3785,8 +3937,8 @@ class MDCompiler:
 
         mermaid_lines: List[str] = ["```mermaid", "flowchart TD"]
         table_lines: List[str] = [
-            "| Order | Node | Kind | Status | Stability (S) | Due Date |",
-            "| :---: | :--- | :---: | :---: | :---: | :---: |",
+            "| Idea | Status | Next review |",
+            "| :--- | :--- | :--- |",
         ]
 
         id_to_mermaid: Dict[str, str] = {}
@@ -3796,46 +3948,28 @@ class MDCompiler:
             id_to_mermaid[nid] = m_id
             state = nd.get("state", "new")
             fsrs = FSRSState.from_dict(nd.get("fsrs"))
-            node_due = DAGEngine.due_date(nd)
-            is_due = bool(node_due and node_due <= today_str)
+            is_due = bool(fsrs.due and fsrs.due <= today_str)
             obs_meta = nd.get("obsidian") or {}
             obs_status = obs_meta.get("status")
-            obs_path = obs_meta.get("note_path")
 
-            if state == "review" and not is_due and (fsrs.reps > 0):
+            if state == "review" and not is_due and (fsrs.reps > 0) and obs_status != "fleeting":
                 badge = "✅"
-                status_label = "✅ Review"
+                status_label = "✅ Remembered"
                 mastered_count += 1
             elif obs_status == "fleeting" or state in ("learning", "relearning", "review") or (fsrs.reps > 0):
                 badge = "🔄"
-                status_label = "🔄 Fleeting" if obs_status == "fleeting" else ("🔄 Due" if is_due else "🔄 Learning")
-                learning_count += 1
-            elif DAGEngine.is_node_provisional(nd):
-                badge = "🔄"
-                status_label = "🔄 Provisional (probe pass, not graded yet)"
+                status_label = "🔄 Review due" if is_due else "🔄 Learning"
                 learning_count += 1
             else:
                 badge = "🔒"
-                status_label = "🔒 New/Locked"
+                status_label = "🔒 Not learned yet"
                 locked_count += 1
 
             safe_label = (nd.get("title") or nid).replace('"', "'")
-            s_disp = f"{fsrs.s:.1f}d" if fsrs.s is not None else "—"
-            due_disp = node_due or "—"
-            mermaid_lines.append(f'  {m_id}["{badge} {safe_label} (S={s_disp})"]')
+            mermaid_lines.append(f'  {m_id}["{badge} {safe_label}"]')
 
-            note_title = VaultGate.sanitize_title(nd.get("title") or nid)
-            if obs_status == "fleeting" or (isinstance(obs_path, str) and obs_path.startswith("05 - Fleeting/mnemosyne/")):
-                fl_rel = obs_path or f"05 - Fleeting/mnemosyne/{sanitized_topic}/{note_title}.md"
-                fl_link = fl_rel[:-3] if fl_rel.endswith(".md") else fl_rel
-                wikilink = f"[[{fl_link}|{nd.get('title') or nid}]]"
-            elif DAGEngine.is_node_attempted(nd) or obs_status == "permanent":
-                wikilink = f"[[{note_title}|{nd.get('title') or nid}]]"
-            else:
-                wikilink = nd.get("title") or nid
-            table_lines.append(
-                f"| {nd.get('order', idx)} | {wikilink} | `{nd.get('kind', 'concept')}` | {status_label} | {s_disp} | {due_disp} |"
-            )
+            # A link to a note that does not exist would make an empty one when clicked
+            table_lines.append(f"| {cls.note_link(nd, table=True)} | {status_label} | {fsrs.due or '—'} |")
 
         for nd in nodes:
             nid = nd["id"]
@@ -3845,14 +3979,12 @@ class MDCompiler:
         mermaid_lines.append("```")
 
         total_n = len(nodes)
-        canvas_rel_link = f"[[{sanitized_topic}.canvas|Open Interactive Canvas (04 - Permanent/Visualizations/Canvases)]]"
         inner_moc = "\n\n".join([
             f"**Goal:** {cls.neutralize_markdown_injections(topic.get('goal') or '')}\n"
-            f"**Domain:** `{topic.get('domain', 'General')}` | **Progress:** "
-            f"✅ `{mastered_count}` Mastered · 🔄 `{learning_count}` Learning/Due · 🔒 `{locked_count}` Locked (`{total_n}` total)\n"
-            f"**Visual Topology:** {canvas_rel_link}",
-            "## Epistemic Dependency Graph\n" + "\n".join(mermaid_lines),
-            "## Curriculum Nodes\n" + "\n".join(table_lines),
+            f"**Progress:** ✅ {mastered_count} remembered · 🔄 {learning_count} learning or due · 🔒 {locked_count} not learned yet ({total_n} ideas)\n"
+            f"**Canvas:** [[{sanitized_topic}.canvas|Open the map as a canvas]]",
+            "## How the ideas build on each other\n\n" + "\n".join(mermaid_lines),
+            "## Ideas\n\n" + "\n".join(table_lines),
         ])
 
         moc_hash = cls.compute_body_hash(inner_moc)
@@ -3872,8 +4004,8 @@ class MDCompiler:
             existing_spans, existing_parsed, rest_moc = cls.parse_frontmatter_spans(raw_moc)
             prefix, _, suffix = cls.split_managed_body(rest_moc)
         else:
-            prefix = f"\n# {topic_title} — Map of Content\n\n"
-            suffix = "\n\n## Synthesis & Cross-Topic Links\n"
+            prefix = f"\n# {topic_title}\n\n"
+            suffix = "\n\n## My notes\n"
 
         fm_str = cls.patch_frontmatter(
             existing_spans, existing_parsed, managed_updates, req_tags, req_aliases
@@ -3881,24 +4013,40 @@ class MDCompiler:
         full_moc = f"{fm_str}{prefix}{_MANAGED_START}\n{inner_moc}\n{_MANAGED_END}{suffix}"
         return store.atomic_write_text(abs_moc, full_moc, require_in_vault=True)
 
+    @staticmethod
+    def note_link(node: Dict[str, Any], table: bool = False) -> str:
+        title = str(node.get("title") or node["id"])
+        if not (node.get("obsidian") or {}).get("note_path"):
+            return title
+        clean = VaultGate.sanitize_title(title)
+        return f"[[{clean}]]" if clean == title else f"[[{clean}{chr(92) if table else ''}|{title}]]"
+
+    @classmethod
+    def canvas_text(cls, node: Dict[str, Any], badge: str) -> str:
+        """An idea that was not learned yet shows only its name: its lesson starts with a guess."""
+        lines = [f"### {cls.note_link(node)}", badge]
+        if FSRSState.from_dict(node.get("fsrs")).reps > 0 or DAGEngine.is_node_credited(node):
+            idea = (node.get("lesson") or {}).get("idea") or node.get("unconditional_truth") or node.get("claim") or ""
+            lines += ["", cls.neutralize_markdown_injections(idea)]
+        return "\n".join(lines)
+
     @classmethod
     def compile_topic_canvas(
         cls,
         store: StateStore,
         topic: Dict[str, Any],
         canvas_path_override: Optional[Path] = None,
-        dest_folder: str = "04 - Permanent/Visualizations/Canvases",
+        dest_folder: Optional[str] = None,
     ) -> Path:
         """
         RFC-002: Generates an Obsidian-native .canvas file for a curriculum topic DAG.
-        Enables interactive visual graph traversal with node status badges, KaTeX formulas,
-        Unconditional Truth anchors, and multi-premise prerequisite edges directly in Obsidian.
-        Default destination: '04 - Permanent/Visualizations/Canvases/<Sanitized Topic>.canvas'.
+        Enables visual graph traversal with status badges and prerequisite edges directly in Obsidian.
+        Default destination: `<topic folder>/<Sanitized Topic>.canvas`.
         """
         slug = topic["slug"]
         topic_title = topic.get("title") or slug
         sanitized_topic = VaultGate.sanitize_title(topic_title)
-        rel_canvas = f"{dest_folder}/{sanitized_topic}.canvas"
+        rel_canvas = f"{dest_folder or topic_folder(topic)}/{sanitized_topic}.canvas"
         abs_canvas = canvas_path_override or store.gate.validate_path(
             store.gate.vault_root / rel_canvas,
             mode="w",
@@ -3960,46 +4108,24 @@ class MDCompiler:
             pos = positions.get(nid, (0, 0))
             state = nd.get("state", "new")
             fsrs = FSRSState.from_dict(nd.get("fsrs"))
-            node_due = DAGEngine.due_date(nd)
-            is_due = bool(node_due and node_due <= today_str)
+            is_due = bool(fsrs.due and fsrs.due <= today_str)
             obs_meta = nd.get("obsidian") or {}
             obs_status = obs_meta.get("status")
-            s_disp = f"{fsrs.s:.1f}d" if fsrs.s is not None else "—"
 
-            if state == "review" and not is_due and (fsrs.reps > 0):
-                badge = "✅ Permanent"
+            if state == "review" and not is_due and (fsrs.reps > 0) and obs_status != "fleeting":
+                badge = "✅ Remembered"
                 color = "4"
             elif obs_status == "fleeting" or state in ("learning", "relearning", "review") or (fsrs.reps > 0):
-                badge = "🔄 Due" if is_due else "🔄 Learning/Fleeting"
-                color = "2" if not is_due else "3"
-            elif DAGEngine.is_node_provisional(nd):
-                badge = "🔄 Provisional"
+                badge = "🔄 Review due" if is_due else "🔄 Learning"
                 color = "2" if not is_due else "3"
             else:
-                badge = "🔒 New/Locked"
+                badge = "🔒 Not learned yet"
                 color = "5" if not nd.get("edges", {}).get("requires") else "1"
-
-            node_title = VaultGate.sanitize_title(nd.get("title") or nid)
-            ut_text = nd.get("unconditional_truth") or nd.get("claim") or ""
-            md_text = nd.get("motivated_discovery") or ""
-            kind_str = nd.get("kind", "concept")
-
-            card_lines = [
-                f"### [[{node_title}|{nd.get('title') or nid}]]",
-                f"**Status:** {badge} (`S={s_disp}`)",
-                f"`Kind:` `{kind_str}`",
-                "",
-                "---",
-                "",
-                f"> **Unconditional Truth:**\n> {cls.neutralize_markdown_injections(ut_text)}",
-            ]
-            if md_text:
-                card_lines.append(f"\n*Motivated Discovery:*\n{cls.neutralize_markdown_injections(md_text)}")
 
             canvas_nodes.append({
                 "id": f"node_{slug}_{nid}",
                 "type": "text",
-                "text": "\n".join(card_lines),
+                "text": cls.canvas_text(nd, badge),
                 "x": pos[0],
                 "y": pos[1],
                 "width": card_w,
@@ -4063,13 +4189,13 @@ class MDCompiler:
         cls,
         store: StateStore,
         canvas_path_override: Optional[Path] = None,
-        dest_folder: str = "04 - Permanent/Visualizations/Canvases",
+        dest_folder: Optional[str] = None,
     ) -> Path:
         """
         RFC-002: Generates a unified Obsidian-native World Model .canvas combining
-        all curriculum topics into a multi-cluster knowledge constellation in 04 - Permanent/Visualizations/Canvases/.
+        all curriculum topics into a multi-cluster knowledge constellation in 00 - Maps of Content/.
         """
-        rel_canvas = f"{dest_folder}/Mnemosyne World Model.canvas"
+        rel_canvas = f"{dest_folder or WORLD_FOLDER}/Mnemosyne World Model.canvas"
         abs_canvas = canvas_path_override or store.gate.validate_path(
             store.gate.vault_root / rel_canvas,
             mode="w",
@@ -4148,25 +4274,20 @@ class MDCompiler:
                     nd = node_map[nid]
                     state = nd.get("state", "new")
                     fsrs = FSRSState.from_dict(nd.get("fsrs"))
-                    if state == "review" and (fsrs.reps > 0):
-                        badge = "✅ Permanent"
+                    if state == "review" and (fsrs.reps > 0) and (nd.get("obsidian") or {}).get("status") != "fleeting":
+                        badge = "✅ Remembered"
                         color = "4"
                     elif state in ("learning", "relearning", "review") or (fsrs.reps > 0):
                         badge = "🔄 Learning"
                         color = "2"
-                    elif DAGEngine.is_node_provisional(nd):
-                        badge = "🔄 Provisional"
-                        color = "2"
                     else:
-                        badge = "🔒 Locked"
+                        badge = "🔒 Not learned yet"
                         color = "5" if not nd.get("edges", {}).get("requires") else "1"
 
-                    node_title = VaultGate.sanitize_title(nd.get("title") or nid)
-                    ut_text = nd.get("unconditional_truth") or nd.get("claim") or ""
                     topic_nodes.append({
                         "id": f"wm_{slug}_{nid}",
                         "type": "text",
-                        "text": f"### [[{node_title}|{nd.get('title') or nid}]]\n**Topic:** `{slug}` | {badge}\n\n---\n\n> **Unconditional Truth:**\n> {cls.neutralize_markdown_injections(ut_text)}",
+                        "text": cls.canvas_text(nd, badge),
                         "x": start_x + i * (card_w + gap_x),
                         "y": y,
                         "width": card_w,
@@ -4425,11 +4546,7 @@ class AnkiBridge:
                 settled_sids: Set[str] = {
                     str(r["sid"]) for r in receipts if isinstance(r.get("sid"), str)
                 }
-                latest_rec_by_node: Dict[str, Dict[str, Any]] = {}
-                for r in receipts:
-                    nid_r = r.get("node")
-                    if isinstance(nid_r, str):
-                        latest_rec_by_node[nid_r] = r
+                latest_rec_by_node = Progress.latest_answers(receipts)
 
                 # --------------------------------------------------------------
                 # PHASE 1: REVERSE PULL FIRST (Anki -> Mnemosyne & Obsidian SR)
@@ -4478,16 +4595,14 @@ class AnkiBridge:
 
                             sid = f"anki-{slug}-{nid}-{rev_id}"
                             if sid not in settled_sids:
-                                new_fsrs, trans, eff_g = FSRSEngine.step(
-                                    fsrs_cur,
+                                trans, eff_g = Progress.settle(
+                                    nd,
                                     g,
                                     rev_date,
                                     w=weights,
                                     desired_retention=ret_req,
                                     interval_multiplier=im,
                                     relearning_enabled=relearn_on,
-                                    is_threshold=bool(nd.get("threshold")),
-                                    node_kind=nd.get("kind", "concept"),
                                 )
                                 sha_hex = hashlib.sha256(sid.encode("utf-8")).hexdigest()
                                 rec = ReceiptRecord(
@@ -4523,9 +4638,7 @@ class AnkiBridge:
                                 settled_sids.add(sid)
                                 latest_rec_by_node[nid] = rec_dict
 
-                                nd["fsrs"] = new_fsrs.to_dict()
                                 nd["last_sid"] = sid
-                                nd["state"] = DAGEngine.next_node_state(nd.get("state"), eff_g, blind=False)
                                 pulled.append({
                                     "topic": slug,
                                     "node": nid,
@@ -4534,7 +4647,7 @@ class AnkiBridge:
                                     "ease": g,
                                     "rating": G_TO_RATING[eff_g],
                                     "review_date": rev_date.isoformat(),
-                                    "new_due": new_fsrs.due,
+                                    "new_due": nd["fsrs"]["due"],
                                     "sid": sid,
                                 })
 
@@ -4563,10 +4676,7 @@ class AnkiBridge:
 
                     # Strictly enforce Zettelkasten Graduation Gate:
                     # NEVER push fleeting drafts (status == "fleeting") or ungraduated nodes
-                    if obs.get("status") == "fleeting" and not MDCompiler.is_node_graduated(nd, latest_rec):
-                        skipped_fleeting.append(f"{slug}:{nid}")
-                        continue
-                    if not MDCompiler.is_node_graduated(nd, latest_rec):
+                    if not MDCompiler.is_node_graduated(nd):
                         skipped_fleeting.append(f"{slug}:{nid}")
                         continue
 
@@ -4583,14 +4693,7 @@ class AnkiBridge:
                         obs = nd["obsidian"]
                         note_rel_path = env_pre.note_path
                     else:
-                        sanitized_title = VaultGate.sanitize_title(nd.get("title") or nid)
-                        note_target = topic.get("note_target", "04 - Permanent")
-                        if note_target == "02 - Areas":
-                            domain_dir = VaultGate.sanitize_title(topic.get("domain") or "General")
-                            default_rel = f"02 - Areas/{domain_dir}/{sanitized_title}.md"
-                        else:
-                            default_rel = f"04 - Permanent/{sanitized_title}.md"
-                        note_rel_path = str(obs.get("note_path") or default_rel)
+                        note_rel_path = str(obs.get("note_path") or topic_note(topic, nd))
 
                     # Upload .svg / .png visual anchor via storeMediaFile if present
                     media_filename: Optional[str] = None
@@ -4743,7 +4846,15 @@ def _read_payload_input(
 
 
 def _collect_all_receipts(store: StateStore, topic_filter: Optional[str] = None) -> List[Dict[str, Any]]:
-    slugs = [topic_filter] if topic_filter else sorted({*store.list_topic_slugs(), *store.list_receipt_slugs()})
+    slugs = [topic_filter] if topic_filter else store.list_topic_slugs()
+    # Also scan receipts dir directly
+    r_dir = store.state_path("receipts")
+    if not topic_filter and r_dir.is_dir():
+        for f in sorted(r_dir.iterdir()):
+            if f.is_file() and f.name.endswith(".jsonl"):
+                s = f.name[:-6]
+                if _SLUG_RE.match(s) and s not in slugs:
+                    slugs.append(s)
     out: List[Dict[str, Any]] = []
     for s in slugs:
         out.extend(store.read_jsonl("receipts", f"{s}.jsonl"))
@@ -4754,133 +4865,13 @@ def _collect_all_receipts(store: StateStore, topic_filter: Optional[str] = None)
 # Subcommand Handlers
 # ------------------------------------------------------------------------------
 
-def _safe_url(url: str) -> str:
-    import mnemosyne_storage
-
-    return mnemosyne_storage.redact_url(url)
-
-
-def open_store(args: argparse.Namespace) -> StateStore:
-    """
-    The store the flags, environment and config file point at. --vault or --state-dir without
-    --database means that folder's own files, so a sandbox can never write to a configured database.
-    """
-    gate = VaultGate(vault_override=args.vault, state_override=args.state_dir)
-    url = args.database
-    if not url and not args.vault and not args.state_dir:
-        url, source = Settings.lookup("database")
-        if source == "config file" and os.environ.get("MNEMOSYNE_STATE_DIR"):
-            url = None
-    if url == "files":
-        url = None
-    return StateStore(gate, database_url=url, workspace=args.workspace or Settings.lookup("workspace")[0] or "default")
-
-
-def cmd_config(args: argparse.Namespace) -> Dict[str, Any]:
-    """Show or change the config file. Runs before anything is opened, so a wrong value can be fixed."""
-    values = Settings.read_file()
-    next_step: Optional[str] = None
-    if args.action in ("set", "unset"):
-        if args.key not in Settings.KEYS:
-            raise ValidationError(f"Choose a setting: {', '.join(Settings.KEYS)}.")
-        if args.action == "unset":
-            values.pop(args.key, None)
-        else:
-            value = (args.value or "").strip()
-            if not value:
-                raise ValidationError(f"config set {args.key} needs a value.")
-            if args.key == "vault":
-                folder = Path(value).expanduser().resolve(strict=False)
-                if not folder.is_dir():
-                    raise ValidationError(f"{str(folder)!r} is not a folder. Create it first, then set it as the vault.")
-                value = str(folder)
-            elif args.key == "workspace" and not _SLUG_RE.match(value):
-                raise ValidationError(f"Invalid workspace name {value!r}.")
-            elif args.key == "database":
-                # Connect before saving, so a typo is reported here and not in the next study session
-                with tempfile.TemporaryDirectory(prefix="mnemosyne_boot_") as boot_tmp:
-                    new = StateStore(
-                        VaultGate(vault_override=boot_tmp),
-                        database_url=value,
-                        workspace=args.workspace or Settings.lookup("workspace")[0] or "default",
-                    )
-                    if not new.list_topic_slugs():
-                        next_step = (
-                            "This database holds no topics yet. To bring your current ones along, run "
-                            "`mnemosyne.py storage copy --from files`."
-                        )
-                    new.ledger.close()
-            values[args.key] = value
-        Settings.write_file(values)
-    report: Dict[str, Any] = {"ok": True, "config_file": str(Settings.path()), "settings": {}}
-    for key in Settings.KEYS:
-        value, source = Settings.lookup(key)
-        report["settings"][key] = {"value": _safe_url(value) if value and key == "database" else value, "from": source}
-    if next_step:
-        report["next_step"] = next_step
-    return report
-
-
-def cmd_storage(store: StateStore, args: argparse.Namespace) -> Dict[str, Any]:
-    def ledger_at(place: str) -> Any:
-        """A database URL, a ledger folder, or 'files' for the vault's own ledger folder."""
-        if "://" in place or place.lower().startswith("sqlite:"):
-            workspace = args.workspace or Settings.lookup("workspace")[0] or "default"
-            return StateStore(store.gate, database_url=place, workspace=workspace).ledger
-        folder = store.gate.vault_root / "99 - Meta" / "mnemosyne-state" if place == "files" else Path(place)
-        return StateStore(VaultGate(vault_override=store.gate.vault_root, state_override=folder)).ledger
-
-    def content(ledger: Any) -> Dict[str, Any]:
-        found: Dict[str, Any] = {}
-        for name in ledger.names():
-            if name.endswith(".jsonl"):
-                found[name] = ledger.read_log(name, strict=True)
-            else:
-                found[name] = ledger.read_doc(name, quarantine=False)
-                if found[name] is None:
-                    raise ConcurrencyOrCorruptionError(f"{name} in {ledger.describe()['location']} is not valid JSON.")
-        return found
-
-    def summary(items: Dict[str, Any]) -> Dict[str, int]:
-        return {
-            "topics": sum(1 for n in items if n.startswith("topics/")),
-            "receipts": sum(len(v) for n, v in items.items() if n.startswith("receipts/")),
-            "waiting_to_be_graded": len(items.get("stash.jsonl") or []),
-        }
-
-    if args.action == "status":
-        with store.lock():
-            return {"ok": True, "storage": store.ledger.describe(), "holds": summary(content(store.ledger))}
-
-    source = ledger_at(args.source) if args.source else store.ledger
-    target = ledger_at(args.target) if args.target else store.ledger
-    if source.describe() == target.describe():
-        raise ValidationError("Source and target are the same ledger. Name the other one with --from or --to.")
-    with source.lock():
-        items = content(source)
-        if not any(summary(items).values()):
-            raise ValidationError(f"Nothing to copy: {source.describe()['location']} holds no topics, answers or receipts.")
-        with target.lock():
-            if any(summary(content(target)).values()):
-                raise ValidationError(
-                    f"{target.describe()['location']} already holds study data. Copying would mix two ledgers, so nothing was changed."
-                )
-            target.prepare()
-            for name, value in items.items():
-                (target.write_log if name.endswith(".jsonl") else target.write_doc)(name, value)
-            copied = content(target)
-            if any(copied.get(name) != value for name, value in items.items() if value):
-                raise StorageError("The copy does not match the source.")
-    return {"ok": True, "from": source.describe(), "to": target.describe(), "copied": summary(items), "source_unchanged": True}
-
-
 def cmd_init(store: StateStore, _args: argparse.Namespace) -> Dict[str, Any]:
     model = store.ensure_initialized()
     return {
         "ok": True,
         "vault_root": str(store.gate.vault_root),
         "state_dir": str(store.state_dir),
-        "storage": store.ledger.describe(),
+        "mirror_state_dir": str(store.mirror_dir) if store.mirror_dir else None,
         "engine_version": ENGINE_VERSION,
         "schema": model.get("schema", SCHEMA_VERSION),
     }
@@ -4905,7 +4896,8 @@ def cmd_validate_dag(store: StateStore, args: argparse.Namespace) -> Dict[str, A
     if not dry_run:
         with store.lock():
             store.ensure_initialized()
-            if store.exists("topics", f"{slug}.json"):
+            existing_path = store.state_path("topics", f"{slug}.json")
+            if existing_path.exists():
                 existing = store.load_topic(slug)
                 old_by_id = {nd["id"]: nd for nd in existing.get("nodes", [])}
                 new_ids = {nd["id"] for nd in validated["nodes"]}
@@ -4913,15 +4905,16 @@ def cmd_validate_dag(store: StateStore, args: argparse.Namespace) -> Dict[str, A
                 for nd in validated["nodes"]:
                     old_nd = old_by_id.get(nd["id"])
                     if old_nd:
-                        if DAGEngine.is_node_attempted(old_nd):
+                        if DAGEngine.is_node_credited(old_nd):
                             nd["state"] = old_nd.get("state", nd["state"])
                             nd["fsrs"] = old_nd.get("fsrs", nd["fsrs"])
                             nd["last_sid"] = old_nd.get("last_sid")
+                            for track in ("recall", "transfer"):
+                                if track in old_nd:
+                                    nd[track] = old_nd[track]
                             nd["obsidian"] = old_nd.get("obsidian", nd["obsidian"])
                             if "implicit_credit" in old_nd:
                                 nd["implicit_credit"] = old_nd["implicit_credit"]
-                        if DAGEngine.is_node_provisional(old_nd):
-                            nd["provisional"] = old_nd["provisional"]
                 # Soft-archive removed nodes on --replace or --extend
                 if getattr(args, "replace", False) or getattr(args, "extend", False):
                     for old_id, old_nd in old_by_id.items():
@@ -4958,27 +4951,23 @@ def cmd_status(store: StateStore, args: argparse.Namespace) -> Dict[str, Any]:
         "due": 0,
         "unlocked": 0,
         "locked": 0,
-        "provisional": 0,
     }
 
     for slug in slugs:
         t = store.load_topic(slug)
         nodes = [nd for nd in t.get("nodes", []) if not nd.get("archived")]
         by_id = {nd["id"]: nd for nd in nodes}
-        t_counts = {"new": 0, "learning": 0, "review": 0, "due": 0, "unlocked": 0, "locked": 0, "provisional": 0}
+        t_counts = {"new": 0, "learning": 0, "review": 0, "due": 0, "unlocked": 0, "locked": 0}
         for nd in nodes:
             st = nd.get("state", "new")
             t_counts[st] = t_counts.get(st, 0) + 1
             totals[st] = totals.get(st, 0) + 1
             totals["nodes"] += 1
-            node_due = DAGEngine.due_date(nd)
-            if node_due and node_due <= today_str:
+            fsrs = FSRSState.from_dict(nd.get("fsrs"))
+            if fsrs.due and fsrs.due <= today_str:
                 t_counts["due"] += 1
                 totals["due"] += 1
-            if DAGEngine.is_node_provisional(nd):
-                t_counts["provisional"] += 1
-                totals["provisional"] += 1
-            elif not DAGEngine.is_node_attempted(nd):
+            if not DAGEngine.is_node_credited(nd):
                 if DAGEngine.are_prerequisites_met(nd, by_id):
                     t_counts["unlocked"] += 1
                     totals["unlocked"] += 1
@@ -5012,27 +5001,13 @@ def cmd_status(store: StateStore, args: argparse.Namespace) -> Dict[str, Any]:
         "today": today_str,
         "vault_root": str(store.gate.vault_root),
         "state_dir": str(store.state_dir),
-        "storage": store.ledger.describe(),
         "totals": totals,
         "stash_pending": len(stash_items),
         "inbox_count": inbox_count,
         "anki_synced_nodes": anki_synced_nodes,
         "memory": model.get("memory"),
         "topics": topics_summary,
-        # The whole topic on request: with a database there is no topic file for a skill to open
-        **({"topic": store.load_topic(topic_filter)} if topic_filter else {}),
     }
-
-
-def _due_prompt(nd: Dict[str, Any]) -> Tuple[str, Any]:
-    """What a due node asks: its first blind check, a transfer question, or its usual probe."""
-    if DAGEngine.is_node_provisional(nd):
-        return "verify", nd.get("probe")
-    fsrs = FSRSState.from_dict(nd.get("fsrs"))
-    seasoned = (fsrs.s is not None and fsrs.s >= 21.0) or (fsrs.reps >= 3 and fsrs.lapses == 0)
-    if seasoned and nd.get("transfer_probe"):
-        return "transfer", nd["transfer_probe"]
-    return "review", nd.get("probe")
 
 
 def cmd_next(store: StateStore, args: argparse.Namespace) -> Dict[str, Any]:
@@ -5064,26 +5039,18 @@ def cmd_next(store: StateStore, args: argparse.Namespace) -> Dict[str, Any]:
         by_id = {nd["id"]: nd for nd in nodes}
         for nd in nodes:
             fsrs = FSRSState.from_dict(nd.get("fsrs"))
-            node_due = DAGEngine.due_date(nd)
-            if node_due and node_due <= today_str:
-                action, probe = _due_prompt(nd)
+            if DAGEngine.is_node_credited(nd) and fsrs.due and fsrs.due <= today_str:
                 due_queue.append({
                     "topic": slug,
                     "node": nd["id"],
                     "title": nd.get("title"),
                     "kind": nd.get("kind", "concept"),
-                    "action": action,
-                    "probe": probe,
-                    "due": node_due,
+                    **Progress.next_question(nd),
+                    "due": fsrs.due,
                     "stability": fsrs.s,
                     "reps": fsrs.reps,
-                    "provisional": DAGEngine.is_node_provisional(nd),
                 })
-            elif (
-                not DAGEngine.is_node_attempted(nd)
-                and not DAGEngine.is_node_provisional(nd)
-                and DAGEngine.are_prerequisites_met(nd, by_id)
-            ):
+            elif not DAGEngine.is_node_credited(nd) and DAGEngine.are_prerequisites_met(nd, by_id):
                 encode_queue.append({
                     "topic": slug,
                     "node": nd["id"],
@@ -5130,56 +5097,6 @@ def cmd_next(store: StateStore, args: argparse.Namespace) -> Dict[str, Any]:
     }
 
 
-def session_reminder(args: argparse.Namespace) -> str:
-    """
-    What the SessionStart hook tells the agent about waiting work, or "" when there is none.
-    It only reads, so opening a session can never change the ledger. Topics are named by slug,
-    whose characters are restricted, because this text goes straight into the agent's context.
-    """
-    try:
-        store = open_store(args)
-        model = store.read_json("learner-model.json", quarantine=False) or {}
-        if (model.get("settings") or {}).get("ambient") == "off":
-            return ""
-        today_str = current_date().isoformat()
-        due: Dict[str, int] = {}
-        unreadable = 0
-        for slug in store.list_topic_slugs():
-            raw = store.read_json("topics", f"{slug}.json", quarantine=False)
-            if not isinstance(raw, dict):
-                unreadable += 1
-                continue
-            nodes = DAGEngine.normalize_topic_shape(raw, default_slug=slug).get("nodes", [])
-            count = sum(
-                1 for nd in nodes
-                if not nd.get("archived") and (DAGEngine.due_date(nd) or "9999") <= today_str
-            )
-            if count:
-                due[slug] = count
-        ungraded = len(store.read_jsonl("stash.jsonl"))
-    except StorageError as exc:
-        return f"Mnemosyne could not read the study database, so due reviews are unknown. {exc}"
-
-    facts: List[str] = []
-    if due:
-        ranked = sorted(due.items(), key=lambda kv: (-kv[1], kv[0]))
-        listed = ", ".join(f"{slug}: {count}" for slug, count in ranked[:3])
-        if len(ranked) > 3:
-            listed += f", and {len(ranked) - 3} more topics"
-        total = sum(due.values())
-        facts.append(f"{total} review{'' if total == 1 else 's'} due ({listed}).")
-    if ungraded:
-        facts.append(f"{ungraded} saved answer{'' if ungraded == 1 else 's'} not graded yet.")
-    if unreadable:
-        facts.append(f"{unreadable} topic{'' if unreadable == 1 else 's'} could not be read; `doctor` can check.")
-    if not facts:
-        return ""
-    return (
-        f"Mnemosyne study reminder: {' '.join(facts)} If you have not mentioned this yet, tell the user in one "
-        "short line and offer the mnemosyne review skill. Do not start it unless they ask."
-    )
-
-
 def cmd_probe(store: StateStore, args: argparse.Namespace) -> Dict[str, Any]:
     topic_slug = getattr(args, "topic", None) or getattr(args, "pos_topic", None)
     node_id = getattr(args, "node", None) or getattr(args, "pos_node", None)
@@ -5206,19 +5123,58 @@ def cmd_probe(store: StateStore, args: argparse.Namespace) -> Dict[str, Any]:
             topic, node_id, passed=passed, target_id=target_id
         )
 
-        # A probe pass is the tutor's judgement, not a blind grade: it opens the way forward and
-        # books a first blind check, but writes no receipt, no schedule and no graduation.
+        # Mint pretest receipts and initial FSRS schedules for newly credited strand nodes
         today_dt = current_date()
-        first_check, _, _ = FSRSEngine.apply_rating(
-            FSRSState(), 3, today_dt, w=weights, desired_retention=ret_req, interval_multiplier=im
-        )
-        for c_nid in credited_ids:
-            by_id[c_nid]["provisional"] = {
-                "via": node_id,
-                "on": today_dt.isoformat(),
-                "due": first_check.due,
-            }
-        status["credit"] = "provisional" if credited_ids else None
+        ts_iso = current_iso_timestamp()
+        for idx, c_nid in enumerate(credited_ids):
+            nd = by_id[c_nid]
+            trans, _ = Progress.settle(
+                nd,
+                3,  # good / pretest pass
+                today_dt,
+                kind="pretest",
+                w=weights,
+                desired_retention=ret_req,
+                interval_multiplier=im,
+            )
+            prod_text = f"Credited via binary-search frontier probe pass on {node_id}."
+            sha = StashEngine.compute_stash_sha256(
+                nd.get("claim", ""),
+                nd.get("probe", ""),
+                prod_text,
+                nd.get("rubric") or [],
+            )
+            sid = f"pr-{today_dt.isoformat().replace('-', '')}-{sha[:6]}-{idx}"
+            rec = ReceiptRecord(
+                id=f"rc-{today_dt.isoformat().replace('-', '')}-{sha[:8]}",
+                sid=sid,
+                stash_sha256=sha,
+                ts=today_dt.isoformat(),
+                captured_at=ts_iso,
+                settled_at=ts_iso,
+                source="frontier-probe",
+                topic=topic_slug,
+                node=c_nid,
+                kind="pretest",
+                node_kind=nd.get("kind", "concept"),
+                grade="recalled",
+                rating="good",
+                score=3,
+                produced=True,
+                confidence=3,
+                error_class=None,
+                criteria_met=tuple(True for _ in (nd.get("rubric") or [True])),
+                probe_gap=(),
+                misconceptions=(),
+                production=prod_text,
+                rationale=f"Prerequisite frontier probe passed at {node_id}.",
+                fsrs_transition=trans,
+                artifact_present=bool(nd.get("artifact") or nd.get("mermaid_block")),
+            )
+            nd["last_sid"] = sid
+            nd["last_production"] = prod_text
+            DAGEngine.propagate_prerequisite_credit(topic, c_nid, weight=PREREQ_PROPAGATION_WEIGHT)
+            store.append_jsonl(rec.to_dict(), "receipts", f"{topic_slug}.jsonl")
 
         store.save_topic(topic)
         return status
@@ -5249,10 +5205,10 @@ def cmd_unlock(store: StateStore, args: argparse.Namespace) -> Dict[str, Any]:
             if not DAGEngine.are_prerequisites_met(target, by_id) and not force:
                 missing = [
                     r for r in target.get("edges", {}).get("requires", [])
-                    if r in by_id and not DAGEngine.unlocks_dependents(by_id[r])
+                    if r in by_id and not DAGEngine.is_node_passed(by_id[r])
                 ]
                 raise ValidationError(
-                    f"Cannot unlock {node_id!r}: prerequisites not learned yet {missing}. Pass --force or probe first.",
+                    f"Cannot unlock {node_id!r}: prerequisites not answered right yet {missing}. Pass --force or probe first.",
                     details={"missing_prerequisites": missing},
                 )
             target["unlocked"] = True
@@ -5261,11 +5217,7 @@ def cmd_unlock(store: StateStore, args: argparse.Namespace) -> Dict[str, Any]:
             unlocked_list.append(node_id)
         else:
             for nd in nodes:
-                if (
-                    not DAGEngine.is_node_attempted(nd)
-                    and not DAGEngine.is_node_provisional(nd)
-                    and DAGEngine.are_prerequisites_met(nd, by_id)
-                ):
+                if not DAGEngine.is_node_credited(nd) and DAGEngine.are_prerequisites_met(nd, by_id):
                     nd["unlocked"] = True
                     unlocked_list.append(nd["id"])
 
@@ -5313,7 +5265,7 @@ def cmd_stash(store: StateStore, args: argparse.Namespace) -> Any:
                 t_slug = VaultGate.validate_slug(raw_item.get("topic"), "topic")
                 n_id = VaultGate.validate_slug(raw_item.get("node"), "node")
                 node_obj: Optional[Dict[str, Any]] = None
-                if store.exists("topics", f"{t_slug}.json"):
+                if store.state_path("topics", f"{t_slug}.json").exists():
                     t_data = store.load_topic(t_slug)
                     node_obj = next((n for n in t_data.get("nodes", []) if n.get("id") == n_id), None)
                 rec = StashEngine.create_record(raw_item, node_lookup=node_obj)
@@ -5427,8 +5379,7 @@ def cmd_receipt(store: StateStore, args: argparse.Namespace) -> Dict[str, Any]:
     """
     FR-05: Atomic Blind Assessor Receipt Processing & Idempotency (handles both `receipt` and `batch`).
     Validates EVERY item in the batch before mutating any state:
-      - Requires a sealed answer: sid & stash_sha256 must match stash.jsonl (or skips idempotently
-        if already in receipts). A score with no sealed answer behind it is rejected.
+      - Verifies sid & stash_sha256 against stash.jsonl (or skips idempotently if already in receipts)
       - Rejects produced: false with score >= 3 (Exit Code 1)
       - Anchors FSRS-4.5 calculation to captured_at
       - Propagates prerequisite credit (weight=0.5) on recall
@@ -5495,19 +5446,12 @@ def cmd_receipt(store: StateStore, args: argparse.Namespace) -> Dict[str, Any]:
                 continue
 
             stash_entry = stash_by_sid.get(sid) if isinstance(sid, str) else None
-            if stash_entry is None:
+            topic_slug = raw_item.get("topic") or (stash_entry or {}).get("topic")
+            node_id = raw_item.get("node") or (stash_entry or {}).get("node")
+            if not topic_slug or not node_id:
                 raise ValidationError(
-                    f"Receipt item #{idx} (sid={sid!r}) has no sealed answer in stash.jsonl. "
-                    "Seal the learner's answer with `stash add`, have it graded blind, then settle that sid."
+                    f"Receipt item #{idx} (sid={sid!r}) missing topic/node and not found in stash.jsonl."
                 )
-            # Raises if the sealed record was altered after it was stashed
-            sealed = StashEngine.to_assessor_envelope(stash_entry)
-            topic_slug, node_id = sealed.topic, sealed.node
-            for key, sealed_val in (("topic", topic_slug), ("node", node_id)):
-                if raw_item.get(key) is not None and raw_item[key] != sealed_val:
-                    raise ValidationError(
-                        f"Receipt {key}={raw_item[key]!r} does not match sealed answer {sid!r} ({key}={sealed_val!r})."
-                    )
             VaultGate.validate_slug(topic_slug, "topic")
             VaultGate.validate_slug(node_id, "node")
 
@@ -5520,8 +5464,20 @@ def cmd_receipt(store: StateStore, args: argparse.Namespace) -> Dict[str, Any]:
 
             g, rating_str, grade_str = _resolve_score_rating_grade(raw_item)
 
-            # The sealed answer decides `produced`; a grader may only lower it
-            produced = sealed.produced and raw_item.get("produced") is not False
+            # Determine `produced` and `production`
+            prod_text = raw_item.get("production")
+            if prod_text is None and stash_entry is not None:
+                prod_text = stash_entry.get("production")
+            if prod_text is None:
+                prod_text = ""
+
+            produced_val = raw_item.get("produced")
+            if produced_val is None and stash_entry is not None:
+                produced_val = stash_entry.get("produced")
+            if isinstance(produced_val, bool):
+                produced = produced_val
+            else:
+                produced = bool(str(prod_text).strip())
 
             # CRITICAL GUARD: produced: false with score >= 3 (good/easy/recalled) -> Exit Code 1
             if not produced and g >= 3:
@@ -5532,16 +5488,35 @@ def cmd_receipt(store: StateStore, args: argparse.Namespace) -> Dict[str, Any]:
 
             # Verify cryptographic Claim-Check stash_sha256
             provided_sha = raw_item.get("stash_sha256")
-            expected_sha = sealed.stash_sha256
-            if provided_sha != expected_sha:
-                raise ValidationError(
-                    f"Cryptographic Claim-Check mismatch on sid={sid!r}: receipt stash_sha256={provided_sha!r} != stashed {expected_sha!r}.",
-                    details={"sid": sid, "expected_sha256": expected_sha, "actual_sha256": provided_sha},
+            if stash_entry is not None:
+                expected_sha = stash_entry.get("stash_sha256")
+                if provided_sha is not None and provided_sha != expected_sha:
+                    raise ValidationError(
+                        f"Cryptographic Claim-Check mismatch on sid={sid!r}: receipt stash_sha256={provided_sha!r} != stashed {expected_sha!r}.",
+                        details={"sid": sid, "expected_sha256": expected_sha, "actual_sha256": provided_sha},
+                    )
+                # Also verify production wasn't tampered in receipt if both provided
+                if raw_item.get("production") is not None and raw_item.get("production") != stash_entry.get("production"):
+                    raise ValidationError(
+                        f"Tampered production in receipt for sid={sid!r}: does not match stashed production."
+                    )
+            else:
+                # If not in stash, check if forged stash_sha256 was supplied or if direct receipt requires valid hash
+                computed_sha = StashEngine.compute_stash_sha256(
+                    node_obj.get("claim", ""),
+                    node_obj.get("probe", ""),
+                    str(prod_text),
+                    node_obj.get("rubric") or [],
                 )
-            if raw_item.get("production") is not None and raw_item.get("production") != sealed.production:
-                raise ValidationError(
-                    f"Tampered production in receipt for sid={sid!r}: does not match stashed production."
-                )
+                if provided_sha is not None and provided_sha != computed_sha:
+                    raise ValidationError(
+                        f"Forged or mismatched stash_sha256 for {topic_slug}/{node_id}: {provided_sha!r} != {computed_sha!r}.",
+                        details={"sid": sid, "expected_sha256": computed_sha, "actual_sha256": provided_sha},
+                    )
+                if sid is not None and not str(sid).startswith(("sr-", "pr-", "direct-")) and provided_sha is None:
+                    raise ValidationError(
+                        f"Unknown stash sid {sid!r} not found in stash.jsonl and not previously settled."
+                    )
 
             err_cls = raw_item.get("error_class")
             if err_cls is not None and err_cls not in ("slip", "conceptual"):
@@ -5577,48 +5552,73 @@ def cmd_receipt(store: StateStore, args: argparse.Namespace) -> Dict[str, Any]:
                 })
                 continue
 
-            sealed = StashEngine.to_assessor_envelope(stash_entry)
-            topic_slug, node_id = sealed.topic, sealed.node
+            topic_slug = str(raw_item.get("topic") or (stash_entry or {}).get("topic"))
+            node_id = str(raw_item.get("node") or (stash_entry or {}).get("node"))
             t_data = topics_cache[topic_slug]
             node_obj = next(n for n in t_data["nodes"] if n["id"] == node_id)
 
-            captured_at = str(stash_entry.get("captured_at") or settled_ts)
+            captured_at = str(
+                raw_item.get("captured_at")
+                or (stash_entry or {}).get("captured_at")
+                or settled_ts
+            )
             review_date = parse_iso_date(captured_at) or current_date()
 
-            prod_text = sealed.production
-            produced = sealed.produced and raw_item.get("produced") is not False
-            sha256_hex = sealed.stash_sha256
-            sid = sealed.sid
+            prod_text = str(
+                raw_item.get("production")
+                if raw_item.get("production") is not None
+                else ((stash_entry or {}).get("production") or "")
+            )
+            produced_val = raw_item.get("produced")
+            if produced_val is None and stash_entry is not None:
+                produced_val = stash_entry.get("produced")
+            produced = bool(produced_val) if isinstance(produced_val, bool) else bool(prod_text.strip())
+
+            sha256_hex = (
+                (stash_entry or {}).get("stash_sha256")
+                or raw_item.get("stash_sha256")
+                or StashEngine.compute_stash_sha256(
+                    node_obj.get("claim", ""),
+                    node_obj.get("probe", ""),
+                    prod_text,
+                    node_obj.get("rubric") or [],
+                )
+            )
+            sid = str(
+                raw_item.get("sid")
+                or (stash_entry or {}).get("sid")
+                or f"st-{captured_at.replace('-', '').replace(':', '')}-{sha256_hex[:6]}"
+            )
+            # The stash knows which question was asked; the assessor only copies it
             ev_kind = str(
-                raw_item.get("kind")
+                (stash_entry or {}).get("event_kind")
+                or raw_item.get("kind")
                 or raw_item.get("event_kind")
-                or stash_entry.get("event_kind")
-                or ("review" if DAGEngine.is_node_attempted(node_obj) else "encode")
+                or ("review" if DAGEngine.is_node_credited(node_obj) else "encode")
             )
             n_kind = str(node_obj.get("kind") or "concept")
             err_cls = raw_item.get("error_class")
 
-            new_fsrs, trans, eff_g = FSRSEngine.apply_rating(
-                node_obj.get("fsrs"),
+            asked = (stash_entry or {}).get("probe") or raw_item.get("probe")
+            trans, eff_g = Progress.settle(
+                node_obj,
                 g,
                 review_date,
+                kind=ev_kind,
+                probe=asked,
+                captured_at=captured_at,
+                error_class=err_cls,
                 w=weights,
                 desired_retention=ret_req,
                 interval_multiplier=im,
                 relearning_enabled=relearn_on,
-                is_threshold=bool(node_obj.get("threshold")),
-                node_kind=n_kind,
-                error_class=err_cls,
             )
             eff_rating = G_TO_RATING[eff_g]
             eff_grade = G_TO_GRADE[eff_g]
 
-            node_obj["state"] = DAGEngine.next_node_state(node_obj.get("state"), eff_g, blind=True)
-            node_obj.pop("provisional", None)
-
-            node_obj["fsrs"] = new_fsrs.to_dict()
             node_obj["last_sid"] = sid
-            node_obj["last_production"] = prod_text
+            if ev_kind != "transfer":
+                node_obj["last_production"] = prod_text
 
             propagated = []
             if eff_g >= 3:
@@ -5626,7 +5626,7 @@ def cmd_receipt(store: StateStore, args: argparse.Namespace) -> Dict[str, Any]:
                     t_data, node_id, weight=PREREQ_PROPAGATION_WEIGHT
                 )
 
-            rubric_len = len(node_obj.get("rubric") or [])
+            rubric_len = len((stash_entry or {}).get("rubric") or node_obj.get("rubric") or [])
             raw_crit = raw_item.get("criteria_met")
             if isinstance(raw_crit, list):
                 crit_tuple = tuple(bool(x) for x in raw_crit)
@@ -5650,10 +5650,9 @@ def cmd_receipt(store: StateStore, args: argparse.Namespace) -> Dict[str, Any]:
                     })
                 store.write_json(all_misc, "misconceptions.json")
 
-            # Confidence is what the learner committed to before feedback, so the sealed value wins
-            conf_val = sealed.confidence
-            if conf_val is None:
-                conf_val = raw_item.get("confidence")
+            conf_val = raw_item.get("confidence")
+            if conf_val is None and stash_entry is not None:
+                conf_val = stash_entry.get("confidence")
 
             rec_id = f"rc-{settled_ts.replace('-', '').replace(':', '')}-{len(settled_by_sid) + 1:04d}"
             rec_record = ReceiptRecord(
@@ -5663,7 +5662,7 @@ def cmd_receipt(store: StateStore, args: argparse.Namespace) -> Dict[str, Any]:
                 ts=review_date.isoformat(),
                 captured_at=captured_at,
                 settled_at=settled_ts,
-                source="blind-assessor",
+                source=str(raw_item.get("source") or "blind-assessor"),
                 topic=topic_slug,
                 node=node_id,
                 kind=ev_kind,
@@ -5681,6 +5680,7 @@ def cmd_receipt(store: StateStore, args: argparse.Namespace) -> Dict[str, Any]:
                 rationale=str(raw_item.get("rationale") or "Verified against node rubric."),
                 fsrs_transition=trans,
                 artifact_present=bool(node_obj.get("artifact") or node_obj.get("mermaid_block")),
+                probe=str(asked) if asked else None,
             )
             rec_dict = rec_record.to_dict()
             store.append_jsonl(rec_dict, "receipts", f"{topic_slug}.jsonl")
@@ -5805,24 +5805,20 @@ def cmd_sync_sr(store: StateStore, args: argparse.Namespace) -> Dict[str, Any]:
                     g, d_rev, delta_ease = FSRSEngine.infer_sr_reverse_rating(
                         fsrs_cur, fm_sr_due, fm_sr_ivl, fm_sr_ease
                     )
-                    new_fsrs, trans, eff_g = FSRSEngine.apply_rating(
-                        fsrs_cur,
+                    trans, eff_g = Progress.settle(
+                        nd,
                         g,
                         d_rev,
                         w=weights,
                         desired_retention=ret_req,
                         interval_multiplier=im,
                         relearning_enabled=relearn_on,
-                        is_threshold=bool(nd.get("threshold")),
-                        node_kind=nd.get("kind", "concept"),
                     )
                     sha_input = f"{slug}:{nd['id']}:{d_rev.isoformat()}:{fm_sr_due}:{fm_sr_ivl}:{fm_sr_ease}"
                     sha_hex = hashlib.sha256(sha_input.encode("utf-8")).hexdigest()
                     new_sid = f"sr-{d_rev.isoformat()}-{sha_hex[:8]}"
 
-                    nd["fsrs"] = new_fsrs.to_dict()
                     nd["last_sid"] = new_sid
-                    nd["state"] = DAGEngine.next_node_state(nd.get("state"), eff_g, blind=False)
 
                     rec = ReceiptRecord(
                         id=f"rc-sr-{d_rev.isoformat().replace('-', '')}-{sha_hex[:6]}",
@@ -5864,7 +5860,7 @@ def cmd_sync_sr(store: StateStore, args: argparse.Namespace) -> Dict[str, Any]:
                         "inferred_score": eff_g,
                         "delta_ease": delta_ease,
                         "review_date": d_rev.isoformat(),
-                        "new_due": new_fsrs.due,
+                        "new_due": nd["fsrs"]["due"],
                         "sid": new_sid,
                     })
                 else:
@@ -5888,8 +5884,7 @@ def cmd_sync_sr(store: StateStore, args: argparse.Namespace) -> Dict[str, Any]:
 def cmd_synthesize(store: StateStore, args: argparse.Namespace) -> Dict[str, Any]:
     """
     FR-08 & FR-09 & HLD-04: Automatically runs sync-sr pre-pass (under re-entrant LockMgr),
-    compiles all receipted/credited nodes into 02 - Areas/ or 04 - Permanent/, and compiles
-    <Topic> MoC.md in 00 - Maps of Content/.
+    compiles all receipted/credited nodes, the map and the canvas into the folder of the topic.
     """
     topic_filter = getattr(args, "topic", None)
     include_all_nodes = bool(getattr(args, "all_nodes", False))
@@ -5915,11 +5910,7 @@ def cmd_synthesize(store: StateStore, args: argparse.Namespace) -> Dict[str, Any
             nodes = [nd for nd in topic.get("nodes", []) if not nd.get("archived")]
             by_id = {nd["id"]: nd for nd in nodes}
             receipts = store.read_jsonl("receipts", f"{slug}.jsonl")
-            latest_rec_by_node: Dict[str, Dict[str, Any]] = {}
-            for r in receipts:
-                nid = r.get("node")
-                if isinstance(nid, str):
-                    latest_rec_by_node[nid] = r
+            latest_rec_by_node = Progress.latest_answers(receipts)
 
             stash_by_node: Dict[str, Dict[str, Any]] = {}
             for st_item in stash_rows:
@@ -5930,7 +5921,7 @@ def cmd_synthesize(store: StateStore, args: argparse.Namespace) -> Dict[str, Any
                 nid = nd["id"]
                 if (
                     not include_all_nodes
-                    and not DAGEngine.is_node_attempted(nd)
+                    and not DAGEngine.is_node_credited(nd)
                     and nid not in latest_rec_by_node
                     and nid not in stash_by_node
                 ):
@@ -5961,7 +5952,6 @@ def cmd_synthesize(store: StateStore, args: argparse.Namespace) -> Dict[str, Any
                     "node": nid,
                     "note_path": env.note_path,
                     "status": env.status,
-                    "fleeting_path": env.fleeting_path,
                     "body_hash": env.body_hash,
                     "conflict_snapshot": env.conflict_snapshot,
                 })
@@ -6007,13 +5997,13 @@ def cmd_canvas(store: StateStore, args: argparse.Namespace) -> Dict[str, Any]:
         store.ensure_initialized()
         is_global = getattr(args, "global_model", False) or getattr(args, "all", False)
         topic_slug = getattr(args, "topic", None)
-        dest_folder = getattr(args, "dest", "04 - Permanent/Visualizations/Canvases") or "04 - Permanent/Visualizations/Canvases"
+        dest_folder = getattr(args, "dest", None)
 
         results: List[Dict[str, Any]] = []
 
         if topic_slug:
             t_slug = VaultGate.validate_slug(topic_slug, "topic")
-            if not store.exists("topics", f"{t_slug}.json"):
+            if not store.state_path("topics", f"{t_slug}.json").exists():
                 raise ValidationError(f"Topic {t_slug!r} not found.")
             t_data = store.load_topic(t_slug)
             p = MDCompiler.compile_topic_canvas(store, t_data, dest_folder=dest_folder)
@@ -6238,10 +6228,10 @@ def cmd_verify_expr(_store: StateStore, args: argparse.Namespace) -> Dict[str, A
 def cmd_retention(store: StateStore, args: argparse.Namespace) -> Dict[str, Any]:
     topic_filter = getattr(args, "topic", None)
     all_recs = _collect_all_receipts(store, topic_filter=topic_filter)
-    blind_reviews = [
-        r for r in all_recs
-        if r.get("source") != "obsidian-sr" and r.get("kind") in ("review", "transfer")
-    ]
+    blind = [r for r in all_recs if r.get("source") != "obsidian-sr"]
+    blind_reviews = [r for r in blind if r.get("kind") == "review"]
+    harder = [r for r in blind if r.get("kind") == "transfer"]
+    harder_right = sum(1 for r in harder if (r.get("score") or 0) >= 3)
     sr_reviews = [r for r in all_recs if r.get("source") == "obsidian-sr"]
 
     buckets: Dict[str, Dict[str, int]] = {
@@ -6273,6 +6263,12 @@ def cmd_retention(store: StateStore, args: argparse.Namespace) -> Dict[str, Any]
         "blind_reviews_count": total_b,
         "obsidian_sr_reviews_excluded": len(sr_reviews),
         "observed_retention": observed_rate,
+        # Harder questions measure use of an idea, not memory, so they are counted apart
+        "transfer": {
+            "total": len(harder),
+            "recalled": harder_right,
+            "rate": round(harder_right / float(len(harder)), 4) if harder else None,
+        },
         "horizons": {
             k: {
                 "total": v["total"],
@@ -7304,7 +7300,7 @@ def _generate_study_dock_html() -> str:
       <!-- Injected via JS -->
     </div>
     <div class="sidebar-footer" id="sidebarFooter">
-      <div><strong>Canvas:</strong> 04 - Permanent/Visualizations/Canvases/</div>
+      <div><strong>Canvas:</strong> in the folder of the topic</div>
       <div><strong>Air-Gap:</strong> 100% Local Loopback</div>
     </div>
   </aside>
@@ -7334,6 +7330,16 @@ def _generate_study_dock_html() -> str:
           </div>
         </div>
 
+        <div class="callout-truth" id="truthCard">
+          <div class="callout-label">Unconditional Truth (Invariant Axiom)</div>
+          <div class="callout-body" id="unconditionalTruth">—</div>
+        </div>
+
+        <div class="callout-motivated" id="motivatedCard" style="display:none;">
+          <div class="callout-label">Motivated Discovery (Causal Context & Mechanics)</div>
+          <div class="callout-body" id="motivatedDiscovery">—</div>
+        </div>
+
         <div class="dock-card">
           <div class="dock-header">
             <div class="dock-title">Diagnostic Retrieval Check</div>
@@ -7341,7 +7347,6 @@ def _generate_study_dock_html() -> str:
           </div>
           <div class="probe-stem" id="probeStem">Select a step or click Next to load a node.</div>
 
-          <div id="answerForm" style="display:flex; flex-direction:column; gap:inherit;">
           <div>
             <div class="input-label">Your Verbatim Production</div>
             <textarea id="productionText" rows="3" placeholder="Enter your verbatim answer here... (↵ submits with Ctrl/Cmd or click Commit)"></textarea>
@@ -7356,36 +7361,22 @@ def _generate_study_dock_html() -> str:
           </div>
 
           <div>
-            <div class="input-label">How sure are you? (choose before committing)</div>
-            <div class="confidence-rail" id="confidenceRail">
+            <div class="input-label">Pre-Feedback Confidence</div>
+            <div class="confidence-rail">
               <button type="button" class="conf-btn" data-val="1" onclick="selectConfidence(1)">1: Guessing (25%)</button>
               <button type="button" class="conf-btn" data-val="2" onclick="selectConfidence(2)">2: Half Unsure (50%)</button>
-              <button type="button" class="conf-btn" data-val="3" onclick="selectConfidence(3)">3: Fairly Sure (70%)</button>
+              <button type="button" class="conf-btn selected" data-val="3" onclick="selectConfidence(3)">3: Fairly Sure (70%)</button>
               <button type="button" class="conf-btn" data-val="4" onclick="selectConfidence(4)">4: Certain (90%)</button>
             </div>
-          </div>
           </div>
 
           <div class="dock-actions">
             <span class="stash-status" id="stashStatus">Ready</span>
             <div style="display:flex; gap:8px;">
               <button type="button" onclick="fetchNextNode()">⏭ Next</button>
-              <button type="button" class="primary" id="commitBtn" onclick="submitStash()">↵ Commit Production</button>
+              <button type="button" class="primary" onclick="submitStash()">↵ Commit Production</button>
             </div>
           </div>
-        </div>
-
-        <div class="callout-truth" id="answerClosed" style="display:none;">
-          <div class="callout-label">Answer closed</div>
-          <div class="callout-body" id="answerClosedText"></div>
-        </div>
-        <div class="callout-truth" id="truthCard" style="display:none;">
-          <div class="callout-label">Unconditional Truth (Invariant Axiom)</div>
-          <div class="callout-body" id="unconditionalTruth"></div>
-        </div>
-        <div class="callout-motivated" id="motivatedCard" style="display:none;">
-          <div class="callout-label">Motivated Discovery (Causal Context & Mechanics)</div>
-          <div class="callout-body" id="motivatedDiscovery"></div>
         </div>
       </div>
 
@@ -7446,18 +7437,9 @@ let currentTopicSlug = null;
 let currentTopicData = null;
 let currentNode = null;
 let currentMode = 'all'; // 'all', 'learn', 'practice'
-let selectedConfidence = null; // no default: a preselected value would skew calibration
+let selectedConfidence = 3;
 let recognition = null;
 let isRecording = false;
-
-const NODE_STATUS = {
-  due:         { icon: '🔄', label: '🔄 Review Due',               badge: 'due',      pill: 'due',    color: '#e5a93c' },
-  learned:     { icon: '✅', label: '✅ Learned',                  badge: 'perm',     pill: 'perm',   color: '#2ea043' },
-  learning:    { icon: '🌱', label: '🌱 Learning',                 badge: 'due',      pill: '',       color: '#a371f7' },
-  provisional: { icon: '🔎', label: '🔎 Passed a probe, ungraded', badge: 'unlocked', pill: '',       color: '#a371f7' },
-  ready:       { icon: '🎯', label: '🎯 Active Frontier',          badge: 'unlocked', pill: '',       color: '#38bdf8' },
-  locked:      { icon: '🔒', label: '🔒 Prerequisite Locked',      badge: 'locked',   pill: 'locked', color: '#64748b' }
-};
 
 function escapeHtml(str) {
   if (!str) return '';
@@ -7470,7 +7452,7 @@ async function init() {
     const statData = await statRes.json();
     if (statData.ok) {
       document.getElementById('sidebarFooter').innerHTML = `
-        <div><strong>Canvas:</strong> 04 - Permanent/Visualizations/Canvases/</div>
+        <div><strong>Canvas:</strong> in the folder of the topic</div>
         <div><strong>Pending Stash:</strong> ${statData.stash_pending || 0}</div>
         <div><strong>Retention:</strong> ${statData.memory ? Math.round((statData.memory.observed_retention || 0.9) * 100) : 90}%</div>
       `;
@@ -7586,10 +7568,14 @@ function renderStepRail(nodes) {
 
   nodes.forEach((nd, idx) => {
     const pill = document.createElement('div');
-    const st = NODE_STATUS[nd.status];
-    pill.className = `step-pill ${st.pill}`;
+    const isDue = nd.is_due;
+    const isMastered = nd.is_mastered;
+    const isUnlocked = nd.is_unlocked;
+    const isLocked = !isMastered && !isUnlocked && !isDue;
+
+    pill.className = `step-pill ${isDue ? 'due' : ''} ${isMastered ? 'perm' : ''} ${isLocked ? 'locked' : ''}`;
     pill.id = `step-pill-${nd.id}`;
-    const icon = nd.is_pending ? '⏳' : st.icon;
+    const icon = isMastered ? '✅' : (isDue ? '🔄' : (isUnlocked ? '🎯' : '🔒'));
     pill.innerHTML = `<span>${idx + 1}.</span> <span>${escapeHtml(nd.title || nd.id)}</span> <span>${icon}</span>`;
     pill.onclick = () => selectNodeById(nd.id);
     rail.appendChild(pill);
@@ -7599,17 +7585,17 @@ function renderStepRail(nodes) {
 function updateTopicProgress(topic) {
   const nodes = topic.nodes || [];
   const total = nodes.length;
-  const count = status => nodes.filter(n => n.status === status).length;
+  const mastered = nodes.filter(n => n.is_mastered).length;
+  const due = nodes.filter(n => n.is_due).length;
+  const unlocked = nodes.filter(n => n.is_unlocked).length;
+  const locked = total - mastered - due - unlocked;
 
   document.getElementById('topicProgressStats').innerHTML = `
     <div><strong>Total Nodes:</strong> ${total}</div>
-    <div>✅ <strong>Learned:</strong> ${count('learned')}</div>
-    <div>🔄 <strong>Reviews Due:</strong> ${count('due')}</div>
-    <div>🌱 <strong>Learning:</strong> ${count('learning')}</div>
-    <div>🔎 <strong>Passed a probe, ungraded:</strong> ${count('provisional')}</div>
-    <div>🎯 <strong>Ready to Encode:</strong> ${count('ready')}</div>
-    <div>🔒 <strong>Prerequisite Locked:</strong> ${count('locked')}</div>
-    <div>⏳ <strong>Waiting to be graded:</strong> ${nodes.filter(n => n.is_pending).length}</div>
+    <div>✅ <strong>Permanent Mastered:</strong> ${mastered}</div>
+    <div>🔄 <strong>Spaced Reviews Due:</strong> ${due}</div>
+    <div>🎯 <strong>Ready to Encode:</strong> ${unlocked}</div>
+    <div>🔒 <strong>Prerequisite Locked:</strong> ${Math.max(0, locked)}</div>
   `;
 }
 
@@ -7631,50 +7617,36 @@ async function fetchNextNode() {
   try {
     const res = await fetch(`/api/next?slug=${encodeURIComponent(currentTopicSlug)}&mode=${currentMode}`);
     const data = await res.json();
-    if (data.node) {
-      displayNode(data.node);
+    const nd = data.node || data.next;
+    if (nd) {
+      displayNode(nd);
     } else {
-      showEmptyState(data.pending_count || 0);
+      showEmptyState();
     }
   } catch (err) {
     console.error('Fetch next error:', err);
   }
 }
 
-function resetAnswerForm() {
-  document.getElementById('productionText').value = '';
-  document.getElementById('thinkingText').value = '';
-  selectConfidence(null);
-}
-
-function setText(id, text) {
-  document.getElementById(id).textContent = text;
-}
-
-function show(id, visible) {
-  document.getElementById(id).style.display = visible ? 'flex' : 'none';
-}
-
-function showEmptyState(pendingCount) {
+function showEmptyState() {
   currentNode = null;
-  setText('bcNodeId', 'Queue Complete');
-  setText('nodeTitle', currentMode === 'practice' ? 'No reviews due for this topic' : 'Nothing to answer right now');
+  document.getElementById('bcNodeId').textContent = 'Queue Complete';
+  document.getElementById('nodeTitle').textContent = currentMode === 'practice'
+    ? 'No reviews due for this topic!'
+    : (currentMode === 'learn' ? 'All frontier nodes encoded!' : 'All nodes mastered!');
 
-  document.getElementById('nodeStatusBadge').className = pendingCount ? 'status-badge due' : 'status-badge perm';
-  setText('nodeStatusBadge', pendingCount ? `⏳ ${pendingCount} waiting to be graded` : '✅ Up to Date');
-  setText('nodeTelemetryPill', 'S: — · Due: —');
+  document.getElementById('nodeStatusBadge').className = 'status-badge perm';
+  document.getElementById('nodeStatusBadge').textContent = '✅ Up to Date';
+  document.getElementById('nodeTelemetryPill').textContent = 'All scheduled reviews completed';
   document.getElementById('obsidianLink').style.display = 'none';
 
-  setText('probeStem', pendingCount
-    ? 'Your answers are sealed. Run /mnemosyne:review to have them graded, then come back.'
-    : 'Click any step in the rail above to look at it, or switch modes in the top bar.');
-  show('answerForm', false);
-  show('commitBtn', false);
-  show('answerClosed', false);
-  show('truthCard', false);
-  show('motivatedCard', false);
-  setText('stashStatus', '');
-  resetAnswerForm();
+  document.getElementById('unconditionalTruth').textContent = currentMode === 'practice'
+    ? 'Your retention schedule is in equilibrium. Switch to Teaching mode to encode new frontier concepts, or pick any node from the step rail.'
+    : 'All nodes in this curriculum topic are either mastered or locked behind active prerequisites.';
+  document.getElementById('motivatedCard').style.display = 'none';
+  document.getElementById('probeStem').textContent = 'Click on any step in the step rail above to review notes, or switch modes in the top bar.';
+  document.getElementById('productionText').value = '';
+  document.getElementById('thinkingText').value = '';
 }
 
 function displayNode(nd) {
@@ -7683,9 +7655,19 @@ function displayNode(nd) {
   document.getElementById('nodeTitle').textContent = nd.title || nd.id;
 
   const stateTag = document.getElementById('nodeStatusBadge');
-  const st = NODE_STATUS[nd.status];
-  stateTag.className = `status-badge ${st.badge}`;
-  stateTag.textContent = nd.is_pending ? '⏳ Waiting to be graded' : st.label;
+  if (nd.is_mastered) {
+    stateTag.className = 'status-badge perm';
+    stateTag.textContent = '✅ Permanent Mastered';
+  } else if (nd.is_due) {
+    stateTag.className = 'status-badge due';
+    stateTag.textContent = '🔄 Review Due';
+  } else if (nd.is_unlocked) {
+    stateTag.className = 'status-badge unlocked';
+    stateTag.textContent = '🎯 Active Frontier';
+  } else {
+    stateTag.className = 'status-badge locked';
+    stateTag.textContent = '🔒 Prerequisite Locked';
+  }
 
   const sStr = nd.stability !== undefined && nd.stability !== null ? `${Number(nd.stability).toFixed(1)}d` : '—';
   const dueStr = nd.due || '—';
@@ -7694,30 +7676,28 @@ function displayNode(nd) {
 
   // Obsidian link
   const obsLink = document.getElementById('obsidianLink');
-  if (nd.note_url) {
+  if (nd.title) {
     obsLink.style.display = 'inline-flex';
-    obsLink.href = nd.note_url;
+    obsLink.href = `obsidian://open?vault=Vault&file=04%20-%20Permanent%2F${encodeURIComponent(nd.title)}`;
   } else {
     obsLink.style.display = 'none';
   }
 
-  setText('probeStem', nd.probe || 'Explain this concept in your own words.');
+  document.getElementById('unconditionalTruth').textContent = nd.unconditional_truth || nd.claim || '—';
 
-  // The server sends the answer only once it is graded and not due again
-  const answer = nd.answer || {};
-  const canAnswer = !nd.answer_open && !nd.is_pending;
-  show('answerForm', canAnswer);
-  show('commitBtn', canAnswer);
-  show('answerClosed', !nd.answer_open);
-  setText('answerClosedText', nd.is_pending
-    ? 'Your answer is sealed. This opens once it is graded.'
-    : 'Answer the question first. This opens once your answer is graded.');
-  show('truthCard', nd.answer_open);
-  setText('unconditionalTruth', answer.unconditional_truth || '');
-  show('motivatedCard', Boolean(answer.motivated_discovery));
-  setText('motivatedDiscovery', answer.motivated_discovery || '');
-  setText('stashStatus', nd.answer_open ? `Next review: ${nd.due || '—'}` : (nd.is_pending ? 'Sealed' : 'Ready'));
-  resetAnswerForm();
+  const md = nd.motivated_discovery;
+  const mdCard = document.getElementById('motivatedCard');
+  if (md) {
+    document.getElementById('motivatedDiscovery').textContent = md;
+    mdCard.style.display = 'flex';
+  } else {
+    mdCard.style.display = 'none';
+  }
+
+  document.getElementById('probeStem').textContent = nd.probe || nd.claim || 'Explain this concept in your own words.';
+  document.getElementById('productionText').value = '';
+  document.getElementById('thinkingText').value = '';
+  document.getElementById('stashStatus').textContent = 'Ready';
 
   // Highlight step pill
   document.querySelectorAll('.step-pill').forEach(el => el.classList.remove('active'));
@@ -7777,7 +7757,6 @@ function toggleDictation() {
 }
 
 async function submitStash() {
-  if (currentNode && (currentNode.answer_open || currentNode.is_pending)) return;
   if (!currentNode || !currentTopicSlug) {
     alert('No active node to commit.');
     return;
@@ -7789,18 +7768,17 @@ async function submitStash() {
     return;
   }
 
-  if (selectedConfidence === null) {
-    document.getElementById('stashStatus').textContent = 'Choose how sure you are first (1 to 4).';
-    document.getElementById('confidenceRail').scrollIntoView({ behavior: 'smooth', block: 'center' });
-    return;
-  }
-
   const payload = {
     topic: currentTopicSlug,
     node: currentNode.id,
     production: prod,
     thinking: thinking || null,
-    confidence: selectedConfidence
+    confidence: selectedConfidence,
+    probe: currentNode.probe || '',
+    claim: currentNode.claim || '',
+    rubric: currentNode.rubric || ['Accurate causal explanation of the mechanism'],
+    kind: currentNode.is_due ? 'review' : 'encode',
+    produced: true
   };
 
   const statusEl = document.getElementById('stashStatus');
@@ -7836,7 +7814,7 @@ async function triggerCanvas() {
     });
     const data = await res.json();
     if (data.ok) {
-      alert(`Obsidian Canvas generated successfully in 04 - Permanent/Visualizations/Canvases!\\nPath: ${data.canvas_path}`);
+      alert(`Obsidian Canvas generated successfully!\\nPath: ${data.canvas_path}`);
     } else {
       alert(`Canvas error: ${data.error}`);
     }
@@ -7878,7 +7856,10 @@ function renderMinimap(nodes) {
   nodes.forEach((nd, i) => {
     const y = 25 + i * 36;
     const isCur = currentNode && currentNode.id === nd.id;
-    const color = NODE_STATUS[nd.status].color;
+    let color = '#64748b';
+    if (nd.is_mastered) color = '#2ea043';
+    else if (nd.is_due) color = '#e5a93c';
+    else if (nd.is_unlocked) color = '#38bdf8';
 
     if (isCur) {
       svg += `<circle cx="20" cy="${y}" r="9" fill="none" stroke="#e5a93c" stroke-width="2" />`;
@@ -7950,146 +7931,2746 @@ window.addEventListener('DOMContentLoaded', init);
 
 
 
+DOCK_FONTS_DIR = Path(__file__).resolve().parent.parent / "assets" / "fonts"
+
+
+def _generate_dock_canvas_html() -> str:
+    """
+    TASK-11: The Study Dock as one zoomable canvas (offline, one page, no packages).
+    All topics, one topic and one study card are the same plane at different zoom levels.
+    The graph is revealed by progress: `build_dock_world` decides what the page may show.
+    """
+    return r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mnemosyne — Study Dock</title>
+<!-- Look and motion after continuous-ui by Sun Chuanqi (MIT). Fonts: Space Grotesk and IBM Plex Mono (OFL), in assets/fonts. -->
+<style>
+  @font-face { font-family: "Space Grotesk"; src: url("/fonts/space-grotesk-latin-ext-wght-normal.woff2") format("woff2"); font-weight: 300 700; font-display: swap; unicode-range: U+0100-02BA, U+1E00-1E9F, U+1EF2-1EFF; }
+  @font-face { font-family: "Space Grotesk"; src: url("/fonts/space-grotesk-latin-wght-normal.woff2") format("woff2"); font-weight: 300 700; font-display: swap; unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212; }
+  @font-face { font-family: "IBM Plex Mono"; src: url("/fonts/ibm-plex-mono-latin-ext-400-normal.woff2") format("woff2"); font-weight: 400; font-display: swap; unicode-range: U+0100-02BA, U+1E00-1E9F, U+1EF2-1EFF; }
+  @font-face { font-family: "IBM Plex Mono"; src: url("/fonts/ibm-plex-mono-latin-400-normal.woff2") format("woff2"); font-weight: 400; font-display: swap; unicode-range: U+0000-00FF, U+2000-206F, U+2190-2193, U+2212; }
+  @font-face { font-family: "IBM Plex Mono"; src: url("/fonts/ibm-plex-mono-latin-600-normal.woff2") format("woff2"); font-weight: 600; font-display: swap; unicode-range: U+0000-00FF, U+2000-206F, U+2190-2193, U+2212; }
+
+  :root {
+    color-scheme: dark;
+    --bg: #06090e;
+    --strip: #080c12;
+    --card: #0b1017;
+    --focus: #0f1723;
+    --line: #192330;
+    --strong: #2d3f56;
+    --text: #eef4fb;
+    --second: #aebed0;
+    --muted: #8294a9;
+    --accent: #38e8ff;
+    --due: #ff5a4a;
+    --inflow: #7aa8ff;
+    --busy: #ffd23f;
+    --steel: #6f93b5;
+    --mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+    accent-color: var(--accent);
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; overflow: hidden; }
+  body {
+    display: flex;
+    flex-direction: column;
+    background: var(--bg);
+    color: var(--text);
+    font: 14px/1.5 "Space Grotesk", system-ui, -apple-system, "Segoe UI", sans-serif;
+    font-variant-numeric: tabular-nums;
+  }
+  /* Small instrument labels */
+  .mono, .study h3, .label label, .sure legend, dialog label, kbd, code { font-family: var(--mono); }
+  .caps, .study h3, .label label, .sure legend, dialog label { font-size: 11px; line-height: 16px; font-weight: 400; letter-spacing: 0.09em; text-transform: uppercase; color: var(--muted); }
+
+  button, input, textarea { font: inherit; color: inherit; }
+  button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
+    min-height: 32px;
+    padding: 0 12px;
+    border: 1px solid var(--strong);
+    border-radius: 2px;
+    background: var(--card);
+    font-size: 13px;
+    font-weight: 500;
+    white-space: nowrap;
+    cursor: pointer;
+  }
+  button:hover { border-color: var(--accent); background: var(--focus); }
+  button:disabled { opacity: 0.45; border-color: var(--line); background: var(--card); cursor: default; }
+  button.primary { border-color: var(--accent); background: var(--accent); color: #05080d; font-weight: 600; }
+  button.primary:hover { background: #7ff0ff; }
+  button.plain { border-color: transparent; background: none; color: var(--second); }
+  button.plain:hover { color: var(--accent); }
+  :focus-visible { outline: 1px solid var(--accent); outline-offset: 2px; }
+  input[type="text"], textarea {
+    width: 100%;
+    padding: 9px 11px;
+    border: 1px solid var(--strong);
+    border-radius: 2px;
+    background: var(--bg);
+    font-size: 15px;
+    line-height: 1.5;
+    caret-color: var(--accent);
+  }
+  input[type="text"]:focus, textarea:focus { outline: none; border-color: var(--accent); }
+  ::placeholder { color: #74869b; opacity: 1; }
+  ::selection { background: rgba(56, 232, 255, 0.28); }
+  textarea { display: block; resize: none; field-sizing: content; max-height: 260px; min-height: 62px; }
+  textarea[name="production"] { min-height: 112px; }
+  [hidden] { display: none !important; }
+  .glyph { flex: none; display: block; width: 12px; height: 12px; fill: none; stroke: currentColor; stroke-width: 1.2; }
+
+  /* Marks in the corners of the window */
+  .reg { position: fixed; z-index: 40; width: 10px; height: 10px; border: 0 solid var(--accent); opacity: 0.7; pointer-events: none; }
+  .reg:nth-of-type(1) { top: 4px; left: 4px; border-width: 1px 0 0 1px; }
+  .reg:nth-of-type(2) { top: 4px; right: 4px; border-width: 1px 1px 0 0; }
+  .reg:nth-of-type(3) { bottom: 4px; left: 4px; border-width: 0 0 1px 1px; }
+  .reg:nth-of-type(4) { bottom: 4px; right: 4px; border-width: 0 1px 1px 0; }
+
+  /* ---- Strips above and below the canvas ---- */
+  .bar, .foot {
+    position: relative;
+    z-index: 10;
+    display: flex;
+    align-items: center;
+    flex: none;
+    gap: 8px;
+    padding: 0 16px 0 18px;
+    background: var(--strip);
+  }
+  .bar { height: 46px; border-bottom: 1px solid var(--line); }
+  .bar button, .foot button { min-height: 28px; }
+  .brand { display: flex; align-items: center; gap: 8px; margin-right: 10px; font: 600 12px/16px var(--mono); letter-spacing: 0.12em; text-transform: uppercase; }
+  .brand::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--accent); }
+  .crumbs { display: flex; align-items: center; min-width: 0; flex: 1; color: var(--muted); }
+  .crumbs button { min-width: 0; padding: 0 8px; color: var(--muted); }
+  .crumbs button span { overflow: hidden; text-overflow: ellipsis; }
+  .crumbs button[aria-current] { color: var(--text); }
+  .go b, .waiting-pill b { font: 600 12px/1 var(--mono); }
+  .go.due b { color: var(--due); }
+  .go.ready b { color: var(--accent); }
+  .waiting-pill b { color: var(--inflow); }
+  .waiting-pill.busy b { color: var(--busy); }
+  .foot { height: 34px; border-top: 1px solid var(--line); font: 11px/16px var(--mono); letter-spacing: 0.04em; color: var(--muted); }
+  .now { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .now b { margin-right: 8px; font-weight: 600; letter-spacing: 0.09em; text-transform: uppercase; color: var(--accent); }
+  .now b[data-look="due"] { color: var(--due); }
+  .now b[data-look="waiting"] { color: var(--inflow); }
+  .now b[data-look="grading"] { color: var(--busy); }
+  .now b:is([data-look="known"], [data-look="learning"], [data-look="locked"]) { color: var(--second); }
+  .now em { margin-right: 8px; font: 500 13px/16px "Space Grotesk", sans-serif; letter-spacing: 0; color: var(--text); }
+  .now .phone { display: none; }
+  .legend { display: flex; gap: 16px; margin-right: 10px; }
+  .legend span { display: flex; align-items: center; gap: 6px; white-space: nowrap; }
+  .legend .bars { align-items: flex-end; gap: 1px; }
+  .zoom { display: flex; align-items: center; gap: 4px; }
+  .zoom button { width: 28px; min-height: 24px; padding: 0; font-family: var(--mono); }
+  .zoom output { width: 44px; text-align: center; color: var(--second); }
+
+  .menu {
+    position: fixed;
+    inset: 52px 14px auto auto;
+    min-width: 280px;
+    padding: 5px;
+    border: 1px solid var(--strong);
+    border-radius: 2px;
+    background: var(--card);
+    color: var(--text);
+  }
+  .menu button, .menu a {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    width: 100%;
+    min-height: 36px;
+    padding: 0 11px;
+    border: 1px solid transparent;
+    border-radius: 2px;
+    background: none;
+    color: inherit;
+    font-size: 13px;
+    font-weight: 500;
+    text-decoration: none;
+  }
+  .menu button:hover, .menu a:hover { border-color: var(--accent); background: var(--focus); }
+  .menu p { max-width: 300px; padding: 9px 11px; color: var(--second); }
+  .menu p strong { display: block; color: var(--text); font-weight: 600; }
+  kbd { font-size: 11px; color: var(--muted); }
+  code { font-size: 13px; color: var(--accent); }
+
+  /* ---- Canvas ---- */
+  .stage { position: relative; flex: 1; min-height: 0; overflow: hidden; cursor: crosshair; touch-action: none; user-select: none; }
+  .stage.dragging, .stage.dragging * { cursor: grabbing; }
+  .grid { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+  .region { position: absolute; inset: 0; pointer-events: none; }
+  .region > * { pointer-events: auto; }
+  .ground { position: absolute; top: 0; left: 0; border: 1px solid var(--line); border-radius: 2px; }
+  .region .lines { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; pointer-events: none; }
+  .lines path { fill: none; }
+  .lines .base { stroke: #334a63; stroke-width: 1; }
+  .lines .walked .base { stroke: #446685; }
+  .lines .later .base { stroke: #293a4f; stroke-dasharray: 2 4; }
+  .lines .contrast .base { stroke: var(--muted); stroke-dasharray: 1 5; stroke-linecap: round; }
+  /* A lit wire: a faint glow, the wire that draws itself, and a pulse that shows the direction */
+  .lines :is(.glow, .wire, .pulse) { display: none; stroke: var(--wire); }
+  .lines .lit :is(.glow, .wire, .pulse) { display: inline; }
+  .lines .in { --wire: var(--inflow); }
+  .lines .out { --wire: var(--accent); }
+  .lines .contrast { --wire: var(--second); }
+  .lines .alarm { --wire: var(--due); }
+  .lines .glow { stroke-width: 4.5; opacity: 0.22; stroke-dasharray: 100 100; animation: wire 0.42s ease-out; }
+  .lines .wire { stroke-width: 1.5; stroke-dasharray: 100 100; animation: wire 0.42s ease-out; }
+  .lines .pulse { stroke: #fff; stroke-width: 4; stroke-linecap: round; stroke-dasharray: 0.01 99.99; animation: pulse 2.4s 0.42s linear infinite backwards; }
+  @keyframes wire { from { stroke-dashoffset: 100; } to { stroke-dashoffset: 0; } }
+  @keyframes pulse { 0% { stroke-dashoffset: 0; } 100% { stroke-dashoffset: -100; } }
+
+  .sign { position: absolute; top: 0; left: 0; min-height: 0; display: block; padding: 0 2px; border: 0; background: none; text-align: left; white-space: nowrap; }
+  .sign:hover { background: none; }
+  .sign strong { display: block; overflow: hidden; text-overflow: ellipsis; font-size: 16px; font-weight: 600; line-height: 1.4; letter-spacing: -0.01em; }
+  .sign:hover strong { color: var(--accent); }
+  .sign > span { display: block; overflow: hidden; text-overflow: ellipsis; font: 11px/16px var(--mono); letter-spacing: 0.04em; color: var(--muted); }
+  .sign .due { color: var(--due); }
+  .sign .ready { color: var(--accent); }
+  .blank { position: absolute; top: 0; left: 0; display: grid; place-content: center; gap: 4px; padding: 20px; text-align: center; color: var(--second); pointer-events: none; overflow: hidden; }
+  .blank code { user-select: text; pointer-events: auto; }
+
+  /* A card shows more as it grows: colour, then a tag, then a short record, then the whole study panel */
+  .card {
+    --tone: var(--strong);
+    --ink: var(--muted);
+    position: absolute;
+    top: 0;
+    left: 0;
+    overflow: hidden;
+    container: card / size;
+    border: 1px solid var(--line);
+    border-radius: 2px;
+    background: var(--card);
+    cursor: pointer;
+  }
+  .card[data-look="due"] { --tone: var(--due); --ink: var(--due); border-color: color-mix(in srgb, var(--due) 55%, var(--card)); }
+  .card[data-look="ready"] { --tone: var(--accent); --ink: var(--accent); border-color: color-mix(in srgb, var(--accent) 42%, var(--card)); }
+  .card[data-look="waiting"] { --tone: var(--inflow); --ink: var(--inflow); border-color: color-mix(in srgb, var(--inflow) 50%, var(--card)); }
+  .card[data-look="grading"] { --tone: var(--busy); --ink: var(--busy); border-color: color-mix(in srgb, var(--busy) 60%, var(--card)); }
+  .card[data-look="locked"] { border: 1px dashed #253346; background: var(--bg); cursor: default; }
+  .card::before { content: ""; position: absolute; z-index: 2; inset: 0 0 auto; height: 2px; background: var(--tone); opacity: 0; pointer-events: none; }
+  .card:is([data-look="due"], [data-look="ready"], [data-look="waiting"])::before { opacity: 0.6; }
+  .card[data-near="in"] { border-left: 2px solid var(--inflow); }
+  .card[data-near="out"] { border-left: 2px solid var(--accent); }
+  .card.main { border: 1px solid var(--tone); background: var(--focus); }
+  .card.main:is([data-look="known"], [data-look="learning"]) { --tone: var(--accent); }
+  .card.main:not([data-look="locked"])::before { opacity: 1; }
+  .card.main .glyph { color: var(--tone); }
+  .card.opened { cursor: default; user-select: text; }
+  .card.grown::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border: 2px solid var(--accent);
+    background: rgba(56, 232, 255, 0.25);
+    opacity: 0;
+    pointer-events: none;
+    animation: grown 1.6s ease-out;
+  }
+  @keyframes grown { 0%, 30% { opacity: 1; } 100% { opacity: 0; } }
+  /* Being graded: a light runs around the edge, and a soft one passes behind the words */
+  .card[data-look="grading"]::after {
+    content: "";
+    position: absolute;
+    z-index: 2;
+    inset: 0;
+    padding: 2px;
+    background: conic-gradient(from var(--turn), transparent 55%, var(--busy) 90%, #fff6cf 97%, transparent);
+    -webkit-mask: linear-gradient(#000 0 0) content-box exclude, linear-gradient(#000 0 0);
+    mask: linear-gradient(#000 0 0) content-box exclude, linear-gradient(#000 0 0);
+    pointer-events: none;
+    animation: turn 1.8s linear infinite;
+  }
+  .card[data-look="grading"] .inner { animation: pass 1.8s linear infinite; }
+  @property --turn { syntax: "<angle>"; inherits: false; initial-value: 0deg; }
+  @keyframes turn { to { --turn: 360deg; } }
+  @keyframes pass { from { background-position: 100% 0; } to { background-position: 0% 0; } }
+
+  /* Too small for words: the fill is the memory */
+  .inner { height: 100%; overflow: hidden; background: color-mix(in srgb, var(--steel) var(--fill, 0%), transparent); }
+  .card[data-look="due"] .inner { background: color-mix(in srgb, var(--due) 22%, transparent); }
+  .card[data-look="grading"] .inner { background: linear-gradient(100deg, transparent 38%, color-mix(in srgb, var(--busy) 45%, transparent) 50%, transparent 62%) 0 0 / 300% 100% color-mix(in srgb, var(--busy) 20%, transparent); }
+  .title {
+    display: none;
+    justify-content: flex-start;
+    gap: 7px;
+    width: 100%;
+    height: 100%;
+    min-height: 0;
+    padding: 0 8px;
+    border: 0;
+    border-radius: 0;
+    background: none;
+    font-size: 12px;
+    font-weight: 500;
+    line-height: 1.2;
+    text-align: left;
+    white-space: normal;
+    color: var(--second);
+    cursor: inherit;
+  }
+  .title:hover { background: none; }
+  .title:focus-visible { outline: none; }
+  .title .glyph { color: var(--ink); }
+  .title .name { flex: 1; min-width: 0; display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow-wrap: break-word; hyphens: auto; }
+  .card:is(.main, [data-near]) .title { color: var(--text); }
+  .card[data-look="locked"] .title > * { visibility: hidden; }
+  .bars { flex: none; display: none; align-items: flex-end; gap: 1px; height: 11px; }
+  .bars i { width: 2px; background: var(--muted); opacity: 0.4; }
+  .bars i.on { background: var(--accent); opacity: 1; }
+  .card[data-look="due"] .bars i.on { background: var(--due); }
+  .head, .peek, .brief, .study { display: none; }
+  .head { align-items: center; gap: 6px; padding: 9px 11px 0; font: 11px/16px var(--mono); }
+  .head .glyph { color: var(--ink); }
+  .head b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; letter-spacing: 0.09em; text-transform: uppercase; color: var(--ink); }
+  .card:is([data-look="known"], [data-look="learning"]) .head b { color: var(--second); }
+  .card.main:is([data-look="known"], [data-look="learning"]) .head b { color: var(--accent); }
+  .head .where { display: none; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
+  .head .chance { flex: none; margin-left: auto; padding: 0 5px; border: 1px solid var(--strong); border-radius: 2px; color: var(--second); }
+
+  @container card (min-width: 78px) and (min-height: 20px) {
+    .inner, .card[data-look="due"] .inner { background: none; }
+    .card[data-look="grading"] .inner { background: linear-gradient(100deg, transparent 38%, color-mix(in srgb, var(--busy) 20%, transparent) 50%, transparent 62%) 0 0 / 300% 100% color-mix(in srgb, var(--busy) 7%, transparent); }
+    .title { display: flex; }
+  }
+  @container card (min-width: 78px) and (max-width: 116px) {
+    .title { gap: 5px; padding: 0 5px; font-size: 11px; line-height: 1.12; }
+    .title .glyph { width: 10px; height: 10px; }
+  }
+  @container card (min-width: 78px) and (max-height: 30px) {
+    .title .name { -webkit-line-clamp: 1; }
+  }
+  @container card (min-width: 78px) and (min-height: 47px) {
+    .title .name { -webkit-line-clamp: 3; }
+  }
+  @container card (min-width: 78px) and (max-width: 170px) and (min-height: 37.5px) and (max-height: 47px) {
+    .title { font-size: 11px; line-height: 1.12; }
+    .title .name { -webkit-line-clamp: 3; }
+  }
+  @container card (min-width: 134px) and (min-height: 20px) {
+    .bars { display: flex; }
+  }
+  @container card (min-width: 165px) and (min-height: 84px) {
+    .head { display: flex; }
+    .title { height: auto; padding: 5px 11px 0; font-size: 14px; font-weight: 600; line-height: 1.28; letter-spacing: -0.01em; color: var(--text); }
+    .title .glyph, .title .bars { display: none; }
+    .card[data-look="locked"] .title { color: var(--second); }
+    .card[data-look="locked"] .title > * { visibility: visible; }
+    .card[data-look="locked"] .title { font-size: 13px; font-weight: 500; }
+    .brief { display: flex; justify-content: space-between; gap: 10px; margin: 7px 11px 0; padding: 5px 0 9px; border-top: 1px solid var(--line); font: 11px/15px var(--mono); color: var(--muted); }
+    .brief .links { white-space: nowrap; }
+    .card[data-look="locked"] .brief { display: none; }
+    .card.main .head, .card.main .brief { animation: print 0.26s steps(16); }
+  }
+  @container card (min-width: 225px) and (min-height: 118px) {
+    .peek { display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 3; margin: 4px 11px 0; font-size: 12.5px; line-height: 1.42; color: var(--second); }
+    .card.main .peek { animation: print 0.32s steps(20); }
+  }
+  @container card (min-width: 330px) and (min-height: 250px) {
+    .inner { overflow-y: auto; overscroll-behavior: contain; touch-action: pan-y; scrollbar-width: thin; scrollbar-color: var(--strong) transparent; }
+    .head { position: sticky; z-index: 1; top: 0; min-height: 53px; margin: 0 28px; padding: 6px 112px 6px 0; border-bottom: 1px solid var(--line); background: var(--focus); gap: 8px; }
+    .card[data-look="grading"] .head { background: color-mix(in srgb, var(--busy) 7%, var(--focus)); }
+    .head .where { display: block; }
+    .title { padding: 16px 28px 0; font-size: 25px; line-height: 1.22; letter-spacing: -0.015em; cursor: default; }
+    .title .name { display: block; }
+    .peek, .brief { display: none; }
+    .study { display: grid; gap: 22px 28px; padding: 10px 28px 26px; }
+  }
+  @container card (min-width: 820px) and (min-height: 250px) {
+    .study { grid-template-columns: minmax(0, 1fr) 316px; align-items: start; }
+  }
+  @container card (min-width: 330px) and (max-width: 520px) and (min-height: 250px) {
+    .head { margin: 0 14px; }
+    .head .where { display: none; }
+    .title { padding: 13px 14px 0; font-size: 20px; }
+    .study { padding: 10px 14px 18px; }
+  }
+  @keyframes print { from { clip-path: inset(0 100% 0 0); } to { clip-path: inset(0); } }
+  .shut { position: absolute; z-index: 2; top: 11px; right: 24px; display: none; min-height: 30px; padding: 0 10px; }
+  .card.opened .shut { display: flex; }
+
+  /* ---- Study panel ---- */
+  .work { min-width: 0; }
+  .work > * + * { margin-top: 16px; }
+  .study .ask h3 { justify-content: flex-start; padding-top: 0; border-top: 0; color: var(--accent); }
+  .ask h3 span { color: var(--muted); }
+  .question { font-size: 17px; line-height: 1.5; color: var(--text); }
+  .study h3 { display: flex; justify-content: space-between; gap: 10px; margin-bottom: 6px; padding-top: 8px; border-top: 1px solid var(--line); }
+  .study p { white-space: pre-line; overflow-wrap: anywhere; }
+  .claim { font-size: 17px; line-height: 1.5; }
+  .prose { font-size: 14.5px; line-height: 1.6; color: var(--second); }
+  .label { display: flex; justify-content: space-between; align-items: flex-end; min-height: 24px; margin-bottom: 5px; }
+  .label button { min-height: 24px; padding: 0 8px; font-size: 12px; }
+  .label button.on { border-color: var(--due); color: var(--due); }
+  .sure { display: grid; grid-template-columns: repeat(4, 1fr); border: 0; gap: 5px; }
+  .sure legend { margin-bottom: 6px; }
+  .sure label { position: relative; padding: 6px 4px; border: 1px solid var(--line); border-radius: 2px; background: var(--card); text-align: center; font-size: 13px; font-weight: 500; line-height: 1.35; color: var(--second); cursor: pointer; }
+  .sure label:hover { border-color: var(--strong); color: var(--text); }
+  .sure input { position: absolute; opacity: 0; }
+  .sure small { display: block; font: 11px/15px var(--mono); color: var(--muted); }
+  .sure label:has(:checked) { border-color: var(--accent); background: var(--focus); color: var(--text); }
+  .sure label:has(:checked) small { color: var(--accent); }
+  .sure label:has(:focus-visible) { outline: 1px solid var(--accent); outline-offset: 2px; }
+  .way { display: flex; flex-wrap: wrap; gap: 4px 12px; padding: 0; list-style: none; }
+  .way li { display: flex; align-items: center; }
+  .way li + li::before { content: ""; width: 10px; height: 1px; margin-right: 12px; background: var(--strong); }
+  .way button { min-height: 24px; padding: 0; border: 0; background: none; font: 12px/24px var(--mono); letter-spacing: 0.04em; color: var(--second); }
+  .way button:not(:disabled):hover { color: var(--text); text-decoration: underline; }
+  .way button:disabled { color: var(--muted); opacity: 1; }
+  .way button[aria-current] { color: var(--accent); }
+  .reply { padding: 12px 14px; border-left: 2px solid var(--busy); background: color-mix(in srgb, var(--busy) 7%, transparent); }
+  .study .reply h3 { padding-top: 0; border-top: 0; color: var(--busy); }
+  .reply p { font-size: 15.5px; line-height: 1.6; color: var(--text); }
+  .reply[data-right="yes"], .reply[data-right="undefined"] { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 7%, transparent); }
+  .study .reply[data-right="yes"] h3, .study .reply[data-right="undefined"] h3 { color: var(--accent); }
+  .study-form .reply { margin-top: 12px; }
+  .thinking { animation: thinking 1.4s ease-in-out infinite alternate; }
+  @keyframes thinking { from { opacity: 0.55; } }
+  .drawing { display: block; max-width: 100%; height: auto; }
+  .examples { display: grid; grid-template-columns: max-content 1fr; gap: 6px 18px; align-items: baseline; }
+  .examples dt { font-size: 17px; line-height: 1.5; color: var(--text); }
+  .examples dd { margin: 0; font-size: 14.5px; line-height: 1.5; color: var(--second); }
+  .acts { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .acts .end { margin-left: auto; }
+  /* The way on stays in sight below a long lesson */
+  .acts.stay { position: sticky; z-index: 1; bottom: 0; padding: 12px 0; margin-bottom: -12px; background: linear-gradient(transparent, var(--focus) 10px); }
+  .oops { color: #ff8a7e; }
+  .busy-text { color: var(--busy); }
+  .verdict strong { display: block; font-weight: 600; color: var(--accent); }
+  .verdict[data-score="2"] strong { color: var(--busy); }
+  .verdict[data-score="1"] strong { color: #ff8a7e; }
+  .study a { color: var(--accent); }
+  .side { min-width: 0; display: grid; gap: 14px; }
+  .meter { display: grid; grid-template-columns: 1fr 96px 40px; align-items: center; gap: 8px; font-size: 13px; line-height: 20px; color: var(--second); }
+  .meter > :last-child { grid-column: 3; text-align: right; font: 12px/20px var(--mono); color: var(--text); white-space: nowrap; }
+  .step[data-right="true"] > :last-child { color: var(--accent); }
+  .step[data-right="false"] > :last-child { color: var(--second); }
+  .meter.plainly { grid-template-columns: 1fr auto; }
+  .meter.plainly > :last-child { grid-column: 2; }
+  .track { height: 4px; background: var(--line); }
+  .track i { display: block; height: 100%; background: var(--accent); }
+  .card[data-look="due"] .track i { background: var(--due); }
+  .jump { display: grid; grid-template-columns: 12px minmax(0, 1fr); justify-content: stretch; justify-items: start; gap: 1px 8px; width: 100%; min-height: 0; padding: 7px 9px; border-color: var(--line); background: var(--card); text-align: left; white-space: normal; line-height: 1.3; }
+  .jump + .jump { margin-top: 5px; }
+  .jump small { grid-column: 2; font: 11px/15px var(--mono); color: var(--muted); }
+  .card.main .jump .glyph { color: var(--muted); }
+  .card.main .jump[data-look="due"] .glyph { color: var(--due); }
+  .card.main .jump[data-look="ready"] .glyph { color: var(--accent); }
+  .card.main .jump[data-look="waiting"] .glyph { color: var(--inflow); }
+  .card.main .jump[data-look="grading"] .glyph { color: var(--busy); }
+  .jump:disabled { border-style: dashed; opacity: 1; color: var(--muted); }
+
+  /* ---- Messages and dialogs ---- */
+  .toast {
+    position: fixed;
+    z-index: 30;
+    left: 50%;
+    bottom: 48px;
+    max-width: min(560px, calc(100vw - 32px));
+    padding: 10px 16px;
+    border: 1px solid var(--accent);
+    border-radius: 2px;
+    background: var(--focus);
+    translate: -50% 0;
+    overflow-wrap: anywhere;
+  }
+  .toast:empty { display: none; }
+  .nothing { position: absolute; inset: 0; display: grid; place-content: center; justify-items: center; gap: 14px; padding: 24px; text-align: center; color: var(--second); }
+  .nothing h1 { font-size: 24px; font-weight: 600; letter-spacing: -0.015em; color: var(--text); }
+  dialog {
+    margin: 12vh auto auto;
+    width: min(480px, calc(100vw - 28px));
+    max-height: 76vh;
+    padding: 20px 22px;
+    border: 1px solid var(--strong);
+    border-top: 2px solid var(--accent);
+    border-radius: 2px;
+    background: var(--card);
+    color: var(--text);
+  }
+  dialog::backdrop { background: rgba(3, 5, 8, 0.7); }
+  dialog h2 { margin-bottom: 12px; font-size: 19px; font-weight: 600; letter-spacing: -0.01em; }
+  dialog label { display: block; margin-top: 12px; }
+  dialog label input, dialog label textarea { margin-top: 5px; font-family: "Space Grotesk", system-ui, sans-serif; letter-spacing: 0; text-transform: none; color: var(--text); }
+  dialog .acts { margin-top: 18px; justify-content: flex-end; }
+  dialog p { color: var(--second); }
+  .found { margin: 8px 0 0; list-style: none; }
+  .found button { justify-content: space-between; width: 100%; min-height: 38px; padding: 4px 11px; border-color: transparent; background: none; text-align: left; white-space: normal; }
+  .found button:hover, .found button.on { border-color: var(--accent); background: var(--focus); }
+  .found small { font: 11px/16px var(--mono); color: var(--muted); white-space: nowrap; }
+  .keys { display: grid; grid-template-columns: auto 1fr; gap: 9px 18px; }
+  .keys dd { color: var(--second); }
+  .keys kbd { padding: 1px 6px; border: 1px solid var(--strong); border-radius: 2px; color: var(--text); }
+
+  @media (max-width: 1180px) {
+    .legend { display: none; }
+  }
+  @media (max-width: 760px) {
+    .bar { padding: 0 10px 0 14px; gap: 6px; }
+    .brand, .crumbs > :not(:first-child), .waiting-pill span { display: none; }
+    .bar button { padding: 0 9px; }
+    .now .phone { display: inline; }
+    .sure { grid-template-columns: repeat(2, 1fr); }
+  }
+  @media (pointer: coarse) {
+    .bar { height: 54px; }
+    .foot { height: 50px; }
+    .bar button, .acts button, .shut { min-height: 40px; }
+    .zoom button { width: 42px; min-height: 40px; }
+    .shut { top: 6px; right: 12px; }
+    .jump { min-height: 44px; }
+    .shut kbd { display: none; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation: none !important; transition: none !important; }
+    .lines .lit .pulse { display: none; }
+  }
+</style>
+</head>
+<body>
+<span class="reg"></span><span class="reg"></span><span class="reg"></span><span class="reg"></span>
+<header class="bar">
+  <span class="brand">Mnemosyne</span>
+  <nav class="crumbs" id="crumbs" aria-label="Where you are"></nav>
+  <button type="button" class="waiting-pill plain" id="waitingBtn" popovertarget="waitingInfo" hidden></button>
+  <button type="button" class="go due" id="goDue"></button>
+  <button type="button" class="go ready" id="goReady"></button>
+  <button type="button" class="plain" popovertarget="menu">Menu</button>
+</header>
+<div class="menu" id="waitingInfo" popover>
+</div>
+<div class="menu" id="menu" popover>
+  <button type="button" data-do="find">Find an idea <kbd>/</kbd></button>
+  <button type="button" data-do="topic">New topic</button>
+  <button type="button" data-do="canvas">Export to an Obsidian canvas</button>
+  <button type="button" data-do="sync">Sync notes with the vault</button>
+  <button type="button" data-do="keys">Keyboard shortcuts <kbd>?</kbd></button>
+  <a href="/classic">Open the classic dock</a>
+</div>
+
+<main class="stage" id="stage" aria-label="Your knowledge graph">
+  <canvas class="grid" id="grid" aria-hidden="true"></canvas>
+</main>
+<footer class="foot">
+  <div class="now" id="now"></div>
+  <div class="legend" id="legend" aria-hidden="true"></div>
+  <div class="zoom">
+    <button type="button" id="zoomOut" aria-label="Zoom out">−</button>
+    <output id="zoomNow" aria-live="off"></output>
+    <button type="button" id="zoomIn" aria-label="Zoom in">+</button>
+  </div>
+</footer>
+<div class="toast" id="toast" role="status"></div>
+
+<dialog id="findBox" aria-label="Find an idea">
+  <input type="text" id="findText" placeholder="Find a topic or an idea you have reached" autocomplete="off" aria-label="Find">
+  <ul class="found" id="found"></ul>
+</dialog>
+<dialog id="topicBox" aria-labelledby="topicHead">
+  <form method="dialog" id="topicForm">
+    <h2 id="topicHead">New topic</h2>
+    <p>The topic starts empty. Then run <code>/learn</code> with its title in Claude to plan its ideas.</p>
+    <label>Title<input type="text" id="topicTitle" required autocomplete="off"></label>
+    <label>Domain<input type="text" id="topicDomain" autocomplete="off" placeholder="General"></label>
+    <label>What do you want to be able to do?<textarea id="topicGoal" rows="2"></textarea></label>
+    <p class="oops" id="topicOops"></p>
+    <div class="acts">
+      <button type="button" class="plain" data-close>Cancel</button>
+      <button type="submit" class="primary">Create topic</button>
+    </div>
+  </form>
+</dialog>
+<dialog id="keysBox" aria-labelledby="keysHead">
+  <h2 id="keysHead">Keyboard shortcuts</h2>
+  <dl class="keys">
+    <dt><kbd>N</kbd> or <kbd>Alt N</kbd></dt><dd>Go to the next review, or the next new idea</dd>
+    <dt><kbd>Ctrl Enter</kbd></dt><dd>Commit your answer</dd>
+    <dt><kbd>Alt 1</kbd> to <kbd>Alt 4</kbd></dt><dd>Choose how sure you are</dd>
+    <dt><kbd>Arrows</kbd></dt><dd>Move between connected ideas</dd>
+    <dt><kbd>Enter</kbd></dt><dd>Open an idea</dd>
+    <dt><kbd>Esc</kbd></dt><dd>Go one step out: idea, topic, all topics</dd>
+    <dt><kbd>+</kbd> and <kbd>−</kbd></dt><dd>Zoom</dd>
+    <dt><kbd>/</kbd></dt><dd>Find an idea</dd>
+  </dl>
+  <div class="acts"><button type="button" data-close>Close</button></div>
+</dialog>
+
+<script>
+function mapLayout(nodes) {
+  const byId = new Map(nodes.map(n => [n.id, n]));
+  const requires = n => (n.requires || []).filter(r => byId.has(r) && r !== n.id);
+  const depth = new Map();
+  const depthOf = (id, seen) => {
+    if (depth.has(id)) return depth.get(id);
+    if (seen.has(id)) return 0;
+    const next = new Set(seen).add(id);
+    const d = Math.max(-1, ...requires(byId.get(id)).map(r => depthOf(r, next))) + 1;
+    depth.set(id, d);
+    return d;
+  };
+  nodes.forEach(n => depthOf(n.id, new Set()));
+
+  const cells = new Map();
+  const columns = [];
+  const addCell = (key, col, real) => {
+    if (cells.has(key)) return cells.get(key);
+    const cell = { key, col, real, near: [], y: 0 };
+    cells.set(key, cell);
+    (columns[col] = columns[col] || []).push(cell);
+    return cell;
+  };
+  nodes.forEach(n => addCell(n.id, depth.get(n.id), true));
+  const edges = [];
+  nodes.forEach(n => requires(n).forEach(r => {
+    const lanes = [];
+    let last = cells.get(r);
+    for (let c = depth.get(r) + 1; c <= depth.get(n.id); c++) {
+      const cell = c === depth.get(n.id) ? cells.get(n.id) : addCell(r + '>' + c, c, false);
+      if (!last.near.includes(cell)) { last.near.push(cell); cell.near.push(last); }
+      if (!cell.real) lanes.push(cell);
+      last = cell;
+    }
+    edges.push({ from: r, to: n.id, lanes });
+  }));
+  const contrasts = [];
+  nodes.forEach(n => (n.contrasts || []).forEach(c => {
+    const known = contrasts.some(e => (e.from === c && e.to === n.id) || (e.from === n.id && e.to === c));
+    if (byId.has(c) && c !== n.id && !known) contrasts.push({ from: n.id, to: c, lanes: [], contrast: true });
+  }));
+
+  // Fewer crossings: sort each column by the average place of what it is linked to
+  const room = (a, b) => (a.real ? 0.5 : 0.18) + (b.real ? 0.5 : 0.18);
+  const stack = col => {
+    let y = 0;
+    col.forEach((c, i) => { if (i) y += room(col[i - 1], c); c.y = y; });
+    col.forEach(c => { c.y -= y / 2; });
+  };
+  columns.forEach(stack);
+  const crossings = () => {
+    let count = 0;
+    columns.slice(0, -1).forEach((col, i) => {
+      const lines = col.flatMap(a => a.near.filter(b => b.col === i + 1).map(b => [a.y, b.y]));
+      lines.forEach((p, k) => lines.slice(k + 1).forEach(q => { if ((p[0] - q[0]) * (p[1] - q[1]) < 0) count++; }));
+    });
+    return count;
+  };
+  let best = Infinity;
+  let bestOrder = columns.map(c => c.slice());
+  for (let pass = 0; pass < 24 && best > 0; pass++) {
+    const found = crossings();
+    if (found < best) { best = found; bestOrder = columns.map(c => c.slice()); }
+    const forward = pass % 2 === 0;
+    (forward ? columns : columns.slice().reverse()).forEach(col => {
+      const wish = new Map(col.map(c => {
+        const near = c.near.filter(o => (forward ? o.col < c.col : o.col > c.col));
+        return [c, near.length ? near.reduce((s, o) => s + o.y, 0) / near.length : c.y];
+      }));
+      col.sort((a, b) => wish.get(a) - wish.get(b));
+      stack(col);
+    });
+  }
+  bestOrder.forEach((order, i) => { columns[i] = order; stack(order); });
+
+  // Move cards towards what they are linked to, but never closer together than they need
+  for (let pass = 0; pass < 30; pass++) {
+    columns.forEach(col => {
+      const wish = col.map(c => (c.near.length ? c.near.reduce((s, o) => s + o.y, 0) / c.near.length : c.y));
+      const y = wish.slice();
+      for (let i = 1; i < y.length; i++) y[i] = Math.max(y[i], y[i - 1] + room(col[i - 1], col[i]));
+      const shift = wish.reduce((s, w, i) => s + w - y[i], 0) / y.length;
+      col.forEach((c, i) => { c.y = y[i] + shift; });
+    });
+  }
+  const all = [...cells.values()];
+  const top = Math.min(...all.map(c => c.y - 0.5));
+  const rows = Math.max(...all.map(c => c.y + 0.5)) - top;
+  all.forEach(c => { c.y -= top; });
+  return { cells, edges: edges.concat(contrasts), cols: columns.length, rows };
+}
+
+
+const $ = id => document.getElementById(id);
+const make = (tag, cls, text) => {
+  const el = document.createElement(tag);
+  if (cls) el.className = cls;
+  if (text) el.textContent = text;
+  if (tag === 'button') el.type = 'button';
+  return el;
+};
+const svgEl = tag => document.createElementNS('http://www.w3.org/2000/svg', tag);
+const mix = (a, b, t) => a + (b - a) * t;
+const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+const smooth = v => { const c = clamp(v, 0, 1); return c * c * (3 - 2 * c); };
+const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+const day = iso => {
+  const d = new Date(`${iso}T12:00:00`);
+  const year = d.getFullYear() === new Date().getFullYear() ? undefined : 'numeric';
+  return d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year });
+};
+const STATUS = { due: 'Review due', ready: 'Ready to learn', known: 'Remembered', learning: 'Learning', waiting: 'Waiting for grading', grading: 'Being graded', locked: 'Not reached yet' };
+const SURE = [['Guessing', '25%'], ['Half unsure', '50%'], ['Fairly sure', '70%'], ['Certain', '90%']];
+
+// One small sign for each state, so that colour is never the only difference
+const GLYPHS = {
+  due: 'M6 1 11 6 6 11 1 6Z M6 4v2.6 M6 7.7v.6',
+  ready: 'M6 1.6 11 10.4H1Z',
+  known: 'M6 1.2a4.8 4.8 0 1 0 .01 0Z M6 4.4a1.6 1.6 0 1 0 .01 0Z',
+  learning: 'M6 1.2a4.8 4.8 0 1 0 .01 0Z',
+  waiting: 'M3.6 1.5H1.3v9h2.3 M8.4 1.5h2.3v9H8.4 M4.4 6h3.2',
+  grading: 'M3.6 1.5H1.3v9h2.3 M8.4 1.5h2.3v9H8.4 M4.4 6h3.2',
+  locked: 'M2.5 6h7',
+};
+const glyph = look => {
+  const svg = svgEl('svg');
+  svg.setAttribute('class', 'glyph');
+  svg.setAttribute('viewBox', '0 0 12 12');
+  svg.setAttribute('aria-hidden', 'true');
+  const path = svgEl('path');
+  path.setAttribute('d', GLYPHS[look]);
+  svg.appendChild(path);
+  return svg;
+};
+// Reviews come due near 90%, so the last 15% is spread over the whole scale
+const strength = memory => clamp(((memory || 0) - 0.85) / 0.15, 0, 1);
+const bars = level => {
+  const box = make('span', 'bars');
+  for (let k = 0; k < 5; k++) {
+    const bar = make('i', k < Math.max(1, Math.round(level * 5)) ? 'on' : '');
+    bar.style.height = `${3 + k * 2}px`;
+    box.appendChild(bar);
+  }
+  return box;
+};
+
+const stateOf = nd => (nd.waiting ? (nd.grading ? 'grading' : 'waiting') : nd.status);
+const VERDICT = { 1: 'Not right yet', 2: 'Partly right', 3: 'Right', 4: 'Right' };
+const LEVEL = {
+  explain: ['Explain', 'Say how it works'],
+  use: ['Use', 'Apply the idea to something new'],
+  judge: ['Judge', 'Decide what is right, and say why'],
+};
+const STEP = { problem: 'Problem', missed: 'What was missing', idea: 'Idea', together: 'Together', question: 'Question' };
+const owes = nd => !nd.waiting && (nd.status === 'due' || nd.status === 'ready');
+const keyOf = (slug, id) => `${slug}/${id}`;
+
+async function api(path, body) {
+  const res = await fetch(path, body && { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const data = await res.json();
+  if (!res.ok || data.error) throw new Error(data.error || `The dock answered ${res.status}`);
+  return data;
+}
+
+let toastTimer = 0;
+function toast(text, ms = 5000) {
+  $('toast').textContent = text;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { $('toast').textContent = ''; }, ms);
+}
+
+// What the learner has typed but not committed. It survives closing the card and reloading.
+const drafts = {
+  all: (() => { try { return JSON.parse(sessionStorage.getItem('mnemosyne-drafts')) || {}; } catch (e) { return {}; } })(),
+  get(key) { return this.all[key] || {}; },
+  set(key, part) { this.all[key] = { ...this.all[key], ...part }; this.save(); },
+  drop(key) { delete this.all[key]; this.save(); },
+  save() { try { sessionStorage.setItem('mnemosyne-drafts', JSON.stringify(this.all)); } catch (e) {} },
+};
+
+// ---- The canvas ----
+// One camera over one large plane. Every topic owns a region as big as the window, so
+// zooming out from a region shows all topics, and zooming into a card opens it for study.
+
+const dock = {
+  world: { topics: [], queue: [], waiting: 0 },
+  rev: null,
+  regions: new Map(),
+  items: new Map(),
+  stage: { w: 0, h: 0 },
+  cam: { x: 0, y: 0, z: 1 },
+  aim: { x: 0, y: 0, z: 1 },
+  far: 1,        // the zoom that shows all topics
+  focus: null,   // the item that opens as the zoom grows
+  hover: null,
+  opened: null,
+  then: null,    // the second half of a long jump
+  land: null,    // the card that gets the keyboard focus once it has a title
+  write: false,  // put the cursor in the answer once the card is open
+  frame: 0,
+  last: 0,
+  started: false,
+  calm: window.matchMedia('(prefers-reduced-motion: reduce)'),
+  el: $('stage'),
+  grid: $('grid').getContext('2d'),
+  lens: { x: 0, y: 0, on: false, power: 0 },   // the ring around the mouse
+  inward: true,  // the direction of the last zoom
+  pointed: false, // the mouse chose the hovered card, not the keyboard
+  shown: null,
+  again: 0,
+
+  // ---- Data ----
+
+  async load() {
+    const world = await api('/api/world');
+    const first = !this.started;
+    const before = new Map([...this.items].map(([k, i]) => [k, i.nd]));
+    this.world = world;
+    this.rev = world.rev;
+    this.sync();
+    if (first) this.start();
+    else this.report(before);
+    this.hud();
+    this.wake();
+  },
+
+  // Bring regions and cards in line with the data. Cards that stay are kept, with what is typed in them.
+  sync() {
+    const { topics } = this.world;
+    let moved = topics.length !== this.regions.size;
+    [...this.regions.keys()].filter(s => !topics.some(t => t.slug === s)).forEach(s => {
+      this.regions.get(s).items.forEach(i => this.items.delete(i.key));
+      this.regions.get(s).el.remove();
+      this.regions.delete(s);
+      moved = true;
+    });
+    topics.forEach(topic => {
+      let region = this.regions.get(topic.slug);
+      if (!region) { region = this.makeRegion(topic); moved = true; }
+      region.topic = topic;
+      const shape = JSON.stringify(topic.nodes.map(n => [n.id, n.requires, n.contrasts]));
+      if (shape !== region.shape) { region.shape = shape; this.layRegion(region); moved = true; }
+      topic.nodes.forEach(nd => this.fill(this.items.get(keyOf(topic.slug, nd.id)), nd));
+      this.paintLines(region);
+      this.signRegion(region);
+    });
+    if (this.focus) this.sideOf(this.focus);
+    let empty = this.el.querySelector('.nothing');
+    if (empty) empty.remove();
+    if (!topics.length) {
+      empty = make('div', 'nothing');
+      const add = make('button', 'primary', 'New topic');
+      add.onclick = () => openTopicBox();
+      empty.append(make('h1', '', 'Your graph is empty'), make('p', '', 'Create a topic here, or run /learn in Claude with something you want to learn.'), add);
+      this.el.appendChild(empty);
+    }
+    if (moved && this.stage.w) this.measure(true);
+  },
+
+  makeRegion(topic) {
+    const el = make('section', 'region');
+    el.setAttribute('aria-label', topic.title);
+    const ground = make('div', 'ground');
+    const lines = svgEl('svg');
+    lines.setAttribute('class', 'lines');
+    lines.setAttribute('aria-hidden', 'true');
+    const sign = make('button', 'sign');
+    ground.dataset.region = sign.dataset.region = topic.slug;
+    const blank = make('div', 'blank');
+    el.append(ground, lines, sign, blank);
+    this.el.appendChild(el);
+    const region = { slug: topic.slug, topic, el, ground, sign, svg: lines, blank, items: [], lines: [], layout: null, x: 0, y: 0 };
+    this.regions.set(topic.slug, region);
+    return region;
+  },
+
+  layRegion(region) {
+    const { nodes, slug } = region.topic;
+    const ids = new Set(nodes.map(n => n.id));
+    region.items.filter(i => !ids.has(i.id)).forEach(i => { i.card.remove(); this.items.delete(i.key); });
+    region.lines.forEach(l => l.group.remove());
+    region.lines = [];
+    region.items = [];
+    region.layout = nodes.length ? mapLayout(nodes) : null;
+    if (!region.layout) return;
+    nodes.forEach(nd => {
+      const key = keyOf(slug, nd.id);
+      const item = this.items.get(key) || this.makeItem(region, nd, key);
+      item.keep = !item.fresh;
+      item.cell = region.layout.cells.get(nd.id);
+      item.needs = [];
+      item.unlocks = [];
+      item.contrasts = [];
+      region.items.push(item);
+    });
+    region.layout.edges.forEach(e => {
+      const a = this.items.get(keyOf(slug, e.from));
+      const b = this.items.get(keyOf(slug, e.to));
+      if (e.contrast) { a.contrasts.push(b); b.contrasts.push(a); }
+      else { a.unlocks.push(b); b.needs.push(a); }
+      const group = svgEl('g');
+      ['base', 'glow', 'wire', 'pulse'].forEach(name => {
+        const path = svgEl('path');
+        path.setAttribute('class', name);
+        if (name !== 'base') path.setAttribute('pathLength', '100');
+        group.appendChild(path);
+      });
+      region.svg.appendChild(group);
+      region.lines.push({ a, b, lanes: e.lanes, contrast: !!e.contrast, group });
+    });
+  },
+
+  makeItem(region, nd, key) {
+    const card = make('article', 'card');
+    card.dataset.key = key;
+    const inner = make('div', 'inner');
+    const head = make('div', 'head');
+    const title = make('button', 'title');
+    title.tabIndex = -1;
+    const peek = make('p', 'peek');
+    const brief = make('div', 'brief');
+    const study = make('div', 'study');
+    inner.append(head, title, peek, brief, study);
+    const shut = make('button', 'shut', 'Back');
+    shut.appendChild(make('kbd', '', 'Esc'));
+    shut.setAttribute('aria-label', 'Back to the topic');
+    shut.onclick = () => this.out();
+    card.append(inner, shut);
+    region.el.appendChild(card);
+    const item = { key, id: nd.id, region, nd: null, card, inner, head, title, peek, brief, study, side: make('aside', 'side'), near: '', lines: null, x: 0, y: 0, dx: 0, dy: 0, w: 0, h: 0, alpha: 1, fresh: true, seen: '' };
+    this.items.set(key, item);
+    return item;
+  },
+
+  // What a closed card still needs: the ideas in front of it, answered right
+  opensWhen(item) {
+    const missing = item.needs.map(i => this.dataOf(i)).filter(n => !n.passed);
+    const todo = missing.filter(n => !n.waiting);
+    if (!missing.length) return 'Further along this path';
+    if (!todo.length) return `Opens when your ${missing.length > 1 ? 'answers are' : 'answer is'} graded right`;
+    const named = todo.find(n => n.title);
+    return named ? `Opens when you get this right: ${named.title}${todo.length > 1 ? `, and ${todo.length - 1} more` : ''}` : 'Further along this path';
+  },
+
+  fill(item, nd) {
+    const opens = nd.status === 'locked' ? this.opensWhen(item) : '';
+    const seen = JSON.stringify([nd, opens]);
+    if (seen === item.seen) return;
+    // The answer that was just committed here has its grade: show it first
+    const justGraded = item.nd && (item.nd.waiting || item.sent) && !nd.waiting && nd.graded;
+    item.judged = this.opened === item && !!(justGraded || (item.judged && nd.graded));
+    const retry = item.again && item.nd.status === 'learning' && nd.status === 'learning' && !nd.waiting;
+    if (!retry) item.again = false;
+    // A lesson goes on while other things change around it
+    const lesson = item.lesson && item.nd.status === nd.status && !nd.waiting;
+    if (!lesson) item.lesson = null;
+    const answerSpot = item.nd && (retry || lesson || (owes(item.nd) && owes(nd) && item.nd.probe === nd.probe));
+    item.seen = seen;
+    item.nd = nd;
+    const as = stateOf(nd);
+    item.card.dataset.look = as;
+    const learned = as === 'known' || as === 'learning';
+    const level = strength(nd.memory);
+    item.card.style.setProperty('--fill', `${learned ? Math.round(16 + 54 * level) : 0}%`);
+    const name = make('span', 'name', nd.title);
+    item.title.replaceChildren(glyph(as), name);
+    if (nd.memory !== null && nd.memory !== undefined && !nd.waiting) item.title.appendChild(bars(level));
+    item.lines = null;
+    item.brief.high = undefined;
+    item.study.high = undefined;
+    item.title.setAttribute('aria-label', nd.title ? `${nd.title}, ${STATUS[as]}` : STATUS.locked);
+    item.title.setAttribute('aria-disabled', as === 'locked');
+    item.head.replaceChildren(glyph(as), make('b', '', STATUS[as]), make('span', 'where', item.region.topic.title));
+    if (item.title.querySelector('.bars')) {
+      const chance = make('span', 'chance', `${Math.round(nd.memory * 100)}%`);
+      chance.title = 'The chance that you remember this now';
+      item.head.appendChild(chance);
+    }
+    item.peek.textContent = (owes(nd) ? nd.probe : nd.claim) || '';
+    item.when = '';
+    if (as === 'locked') {
+      item.when = opens;
+      name.textContent = `${item.when}.`;
+    } else if (nd.due && !nd.waiting) item.when = as === 'due' ? `Due since ${day(nd.due)}` : `Next review ${day(nd.due)}`;
+    else item.when = nd.grading ? 'Claude is grading' : nd.waiting ? (this.world.grader ? 'Not graded yet' : 'Run /review in Claude') : 'New idea';
+    item.brief.replaceChildren(...(as === 'locked' ? [] : [make('span', '', item.when)]));
+    if (as !== 'locked') item.brief.appendChild(make('span', 'links', [item.needs.length && `←${item.needs.length}`, item.unlocks.length && `${item.unlocks.length}→`].filter(Boolean).join(' ')));
+    // A card that is being answered keeps its form when only its dates change
+    if (!answerSpot) { item.study.replaceChildren(); if (this.opened === item || this.focus === item) this.studyCard(item); }
+    if (justGraded && item.judged) item.study.querySelector('.primary').focus({ preventScroll: true });
+  },
+
+  dataOf(item) { return item.region.topic.nodes.find(n => n.id === item.id); },
+
+  paintLines(region) {
+    region.lines.forEach(l => {
+      const a = this.dataOf(l.a).status;
+      const b = this.dataOf(l.b).status;
+      const later = b === 'locked' || a === 'locked';
+      const walked = !later && b !== 'ready';
+      l.gone = l.contrast && (later || l.a.needs.includes(l.b) || l.b.needs.includes(l.a));
+      l.look = l.contrast ? 'contrast' : later ? 'later' : walked ? 'walked' : '';
+      l.seen = null;
+    });
+  },
+
+  signRegion(region) {
+    const { topic, sign, blank } = region;
+    const count = f => topic.nodes.filter(f).length;
+    const due = count(n => stateOf(n) === 'due');
+    const ready = count(n => stateOf(n) === 'ready');
+    const learned = count(n => ['due', 'known', 'learning'].includes(n.status));
+    sign.replaceChildren(make('strong', '', topic.title));
+    const facts = make('span');
+    if (due) facts.append(make('span', 'due', `${due} due`), ' · ');
+    if (ready) facts.append(make('span', 'ready', `${ready} ready`), ' · ');
+    facts.append(topic.nodes.length ? `${learned} of ${topic.nodes.length} learned` : 'Not planned yet');
+    sign.appendChild(facts);
+    blank.replaceChildren();
+    if (topic.error) blank.append(make('p', '', 'This topic could not be read.'), make('code', '', topic.error));
+    else if (!topic.nodes.length) blank.append(make('p', '', 'No ideas here yet. Plan it in Claude with'), make('code', '', `/learn "${topic.title}"`));
+    blank.hidden = !!topic.nodes.length;
+  },
+
+  // Say what changed since the last load, and let the cards that opened light up
+  report(before) {
+    const now = [...this.items.values()].filter(i => before.has(i.key));
+    const grown = now.filter(i => before.get(i.key).status === 'locked' && i.nd.status !== 'locked');
+    const graded = now.filter(i => before.get(i.key).waiting && !i.nd.waiting);
+    grown.concat(graded).forEach(i => {
+      i.card.classList.remove('grown');
+      void i.card.offsetWidth;
+      i.card.classList.add('grown');
+    });
+    const say = [];
+    const only = graded.length === 1 && graded[0].nd;
+    if (only) say.push(`“${only.title}”: ${only.graded ? VERDICT[only.graded.score].toLowerCase() : 'graded'}${only.due ? `, next review ${day(only.due)}` : ''}.`);
+    else if (graded.length) say.push(`${graded.length} answers are graded.`);
+    if (grown.length === 1) say.push(`New on your graph: ${grown[0].nd.title}.`);
+    else if (grown.length) say.push(`${grown.length} new ideas on your graph: ${grown.map(i => i.nd.title).join(', ')}.`);
+    if (say.length) toast(say.join(' '), 9000);
+  },
+
+  start() {
+    this.started = true;
+    this.measure(true);
+    const [slug, id] = location.hash.slice(1).split('/').map(decodeURIComponent);
+    const item = this.items.get(keyOf(slug, id));
+    const region = this.regions.get(slug) || (this.regions.size === 1 ? this.regions.values().next().value : null);
+    if (item && item.nd.status !== 'locked') { this.focus = item; this.studyCard(item); this.write = owes(item.nd); this.aim = this.viewOf(item); }
+    else this.aim = region ? this.topicView(region) : this.worldView();
+    this.cam = { ...this.aim };
+  },
+
+  // ---- Places and views ----
+
+  measure(moved) {
+    const { clientWidth: w, clientHeight: h } = this.el;
+    if (!w || !h) return;
+    const here = this.region();
+    const old = here && { x: here.x, y: here.y };
+    const wide = this.aim.z < 0.85;
+    const resized = w !== this.stage.w || h !== this.stage.h;
+    if (!resized && !moved) return;
+    this.stage = { w, h };
+    const sharp = Math.min(2, window.devicePixelRatio || 1);
+    const { canvas } = this.grid;
+    if (canvas.width !== Math.round(w * sharp) || canvas.height !== Math.round(h * sharp)) {
+      canvas.width = Math.round(w * sharp);
+      canvas.height = Math.round(h * sharp);
+    }
+    const list = [...this.regions.values()];
+
+    // All topics: the grid that gives each region the most room, with its name above it
+    const edge = 28;
+    const gap = 34;
+    const sign = 58;
+    let best = { z: 0, cols: 1 };
+    for (let cols = 1; cols <= Math.max(1, list.length); cols++) {
+      const rows = Math.ceil(list.length / cols) || 1;
+      const z = Math.min((w - edge * 2 - gap * (cols - 1)) / cols / w, (h - edge - 20 - (sign + gap) * rows + gap) / rows / h, 0.72);
+      if (z > best.z) best = { z, cols, rows };
+    }
+    const z = this.far = Math.max(0.05, best.z);
+    const rows = best.rows || 1;
+    const left = (w - best.cols * w * z - (best.cols - 1) * gap) / 2;
+    const top = Math.max(8, (h - rows * (h * z + sign) - (rows - 1) * gap) / 2);
+    list.forEach((r, i) => {
+      r.x = (left + (i % best.cols) * (w * z + gap)) / z;
+      r.y = (top + sign + Math.floor(i / best.cols) * (h * z + sign + gap)) / z;
+      if (!r.layout) { r.middle = 1.6; r.max = 1.6; return; }
+      r.colW = (w - 36) / r.layout.cols;
+      r.rowH = Math.min(190, (h - 88) / r.layout.rows);
+      r.top = (h - 40 - r.rowH * r.layout.rows) / 2;
+      // The zoom at which every card has room for its status and dates
+      r.middle = clamp(Math.max(250 / r.colW, 128 / r.rowH), 1.25, 5);
+      r.max = r.middle * 2.2;
+    });
+    if (!this.started) return;
+    this.then = null;
+    if (this.focus && (this.opened || this.aim.z > this.focus.region.middle * 1.5)) this.aim = this.viewOf(this.focus);
+    else if (wide || !here) this.aim = this.worldView();
+    else if (resized) this.aim = this.topicView(here);
+    else {
+      this.aim.x += (old.x - here.x) * this.aim.z;
+      this.aim.y += (old.y - here.y) * this.aim.z;
+      this.cam.x += (old.x - here.x) * this.cam.z;
+      this.cam.y += (old.y - here.y) * this.cam.z;
+    }
+    this.wake();
+  },
+
+  place(region, cell) {
+    return { x: region.x + 18 + (cell.col + 0.5) * region.colW, y: region.y + region.top + cell.y * region.rowH };
+  },
+
+  worldView() { return { x: 0, y: 0, z: this.far }; },
+  topicView(region) { return { x: -region.x, y: -region.y, z: 1 }; },
+  viewOf(item) {
+    const p = this.place(item.region, item.cell);
+    const z = item.region.max;
+    return { x: this.stage.w / 2 - p.x * z, y: this.stage.h / 2 - p.y * z, z };
+  },
+
+  // The region under the middle of the window
+  region(cam = this.aim) {
+    const x = (this.stage.w / 2 - cam.x) / cam.z;
+    const y = (this.stage.h / 2 - cam.y) / cam.z;
+    let best = null;
+    let bestD = Infinity;
+    this.regions.forEach(r => {
+      const d = Math.hypot(x - r.x - this.stage.w / 2, y - r.y - this.stage.h / 2);
+      if (d < bestD) { best = r; bestD = d; }
+    });
+    return best;
+  },
+
+  get level() { return this.opened ? 'idea' : this.aim.z < 0.85 ? 'world' : 'topic'; },
+
+  // ---- Moving ----
+
+  look(aim) { this.then = null; this.aim = aim; this.wake(); },
+
+  open(item, write) {
+    if (!item || item.nd.status === 'locked') return;
+    const from = this.opened;
+    this.hover = null;
+    this.write = !!write;
+    this.items.forEach(i => { i.title.tabIndex = i === item ? 0 : -1; });
+    this.studyCard(item);
+    const near = !from || from === item || [...from.needs, ...from.unlocks, ...from.contrasts].includes(item);
+    if (near || this.calm.matches) { this.focus = item; this.look(this.viewOf(item)); return; }
+    // A long way: step back far enough to see where the next card is, then go in
+    this.look(from.region === item.region ? this.topicView(item.region) : this.worldView());
+    this.then = item;
+  },
+
+  // One step out: idea, topic, all topics
+  out() {
+    const now = this.opened || this.focus;
+    if (now && now.card.contains(document.activeElement)) now.title.focus({ preventScroll: true });
+    if (recognition) recognition.stop();
+    if (this.opened || (now && this.aim.z > 1.15)) this.look(this.topicView(now.region));
+    else if (this.aim.z > 1.05) this.look(this.topicView(this.region()));
+    else this.look(this.worldView());
+  },
+
+  zoomBy(factor, at) {
+    if (!this.regions.size) return;
+    at = at || { x: this.stage.w / 2, y: this.stage.h / 2 };
+    this.then = null;
+    this.inward = factor > 1;
+    // Zooming in goes to the card in hand, also when it slides out from under the mouse on the way
+    const held = this.focus || (this.pointed ? this.hover : null);
+    const nearest = this.inward && held ? held : this.nearest(at);
+    const region = nearest ? nearest.region : this.region();
+    // There is nothing to open in a card that is not reached yet
+    const max = nearest && nearest.nd.status !== 'locked' ? region.max : region.middle * 1.05;
+    const z = clamp(this.aim.z * factor, this.far, Math.max(max, Math.min(this.aim.z, region.max)));
+    const ratio = z / this.aim.z;
+    this.aim = { x: at.x - (at.x - this.aim.x) * ratio, y: at.y - (at.y - this.aim.y) * ratio, z };
+    if (z > region.middle && nearest && !this.focus) { this.focus = nearest; this.studyCard(nearest); }
+    this.keepInside();
+    clearTimeout(this.settling);
+    this.settling = setTimeout(() => this.settle(), 220);
+    this.wake();
+  },
+
+  // Close to a whole topic or a whole card: finish the movement, but never pull back somebody who is leaving
+  settle() {
+    if (this.then) return;
+    const ahead = this.inward ? this.aim.z < 1.01 : this.aim.z > 0.99;
+    if (ahead && Math.abs(Math.log(this.aim.z)) < 0.14) this.look(this.topicView(this.region()));
+    else if (this.inward && this.opened) this.look(this.viewOf(this.opened));
+  },
+
+  keepInside() {
+    const { w, h } = this.stage;
+    const slack = 0.5 * Math.min(1, (this.aim.z - this.far) / 0.6);
+    this.aim.x = clamp(this.aim.x, w - (w / this.far) * this.aim.z - w * slack, w * slack);
+    this.aim.y = clamp(this.aim.y, h - (h / this.far) * this.aim.z - h * slack, h * slack);
+  },
+
+  holds(item, at) {
+    return Math.abs(item.x - at.x) <= item.w / 2 && Math.abs(item.y - at.y) <= item.h / 2;
+  },
+
+  nearest(at) {
+    // The open card lies on top, so it wins over the cards it covers
+    const main = this.focus || this.hover;
+    if (main && this.holds(main, at)) return main;
+    let best = null;
+    let bestD = Infinity;
+    this.items.forEach(i => {
+      const d = Math.hypot(Math.max(0, Math.abs(i.x - at.x) - i.w / 2), Math.max(0, Math.abs(i.y - at.y) - i.h / 2));
+      if (d < bestD) { best = i; bestD = d; }
+    });
+    return best;
+  },
+
+  // ---- Drawing ----
+
+  wake() {
+    if (this.frame) return;
+    this.frame = requestAnimationFrame(t => this.tick(t));
+  },
+
+  tick(now) {
+    this.frame = 0;
+    if (!this.started || !this.stage.w) return;
+    // Only frame times are compared with each other: another clock can be ahead of them, and time would run backwards
+    const dt = now - this.last < 200 ? clamp((now - this.last) / 1000, 0, 0.05) : 1 / 60;
+    this.last = now;
+    const calm = this.calm.matches;
+    const slow = calm ? 1 : 1 - Math.exp(-9 * dt);
+    const quick = calm ? 1 : 1 - Math.exp(-13 * dt);
+    let moving = false;
+    const go = (from, to, t, end = 0.05) => {
+      const next = Math.abs(to - from) < end ? to : mix(from, to, t);
+      if (next !== to) moving = true;
+      return next;
+    };
+    const { cam, stage } = this;
+    if (this.then) {
+      const { aim } = this;
+      moving = true;
+      if (Math.abs(Math.log(cam.z / aim.z)) < 0.3 && Math.hypot(cam.x - aim.x, cam.y - aim.y) < stage.w * 0.3) {
+        this.focus = this.then;
+        this.then = null;
+        this.aim = this.viewOf(this.focus);
+      }
+    }
+    const { aim } = this;
+    cam.z = go(cam.z, aim.z, slow, 0.0005);
+    cam.x = go(cam.x, aim.x, slow);
+    cam.y = go(cam.y, aim.y, slow);
+
+    const middle = this.focus ? this.focus.region.middle : 1;
+    if (this.focus && aim.z < middle * 0.95 && cam.z < middle * 0.95) {
+      // On the way out the card stays in hand while the mouse is on it
+      if (this.lens.on && this.holds(this.focus, this.lens)) this.hover = this.focus;
+      this.focus = null;
+    }
+    const from = middle * 1.1;
+    const to = middle * 1.9;
+    const opening = this.focus ? smooth((cam.z - from) / (to - from)) : 0;
+    const opened = this.focus && smooth((aim.z - from) / (to - from)) > 0.6 ? this.focus : null;
+    if (opened !== this.opened) {
+      if (this.opened) {
+        this.opened.card.classList.remove('opened');
+        // The grade was read: the next time it opens, the card shows the whole idea again
+        if (this.opened.judged) Object.assign(this.opened, { judged: false, stale: true });
+      }
+      if (opened) opened.card.classList.add('opened');
+      this.opened = opened;
+    }
+    const main = this.focus || this.hover;
+    const linked = new Set(main ? [...main.needs, ...main.unlocks, ...main.contrasts] : []);
+
+    // How high a card gets depends on its text, which is only laid out after it has grown
+    if (main !== this.shown) { this.shown = main; this.again = 4; }
+    if (this.again) { this.again--; moving = true; }
+    // An open card becomes a panel, as large as what it holds
+    const phone = stage.w < 760;
+    const full = { x: stage.w / 2, y: stage.h / 2, w: Math.min(1080, stage.w - (phone ? 14 : 90)), h: stage.h - (phone ? 14 : 44) };
+    if (opening > 0) full.h = clamp(this.panelHeight(main, full, opening > 0.98), 260, full.h);
+    document.body.classList.toggle('reading', !!this.opened);
+    this.lens.power = go(this.lens.power, this.lens.on && !calm && !this.opened && aim.z > 0.85 ? 1 : 0, quick, 0.01);
+    const wide = 1 - smooth((cam.z - this.far) / Math.max(0.05, Math.min(0.9, 1) - this.far));
+
+    this.regions.forEach(r => {
+      const box = { x: r.x * cam.z + cam.x, y: r.y * cam.z + cam.y, w: stage.w * cam.z, h: stage.h * cam.z };
+      const seen = box.x < stage.w && box.x + box.w > 0 && box.y - 60 < stage.h && box.y + box.h > 0;
+      r.el.style.display = seen ? '' : 'none';
+      if (!seen) return;
+      const g = r.ground.style;
+      g.transform = `translate(${box.x.toFixed(1)}px, ${box.y.toFixed(1)}px)`;
+      g.width = `${box.w.toFixed(1)}px`;
+      g.height = `${box.h.toFixed(1)}px`;
+      g.borderColor = `rgba(45, 63, 86, ${wide.toFixed(2)})`;
+      const s = r.sign.style;
+      s.transform = `translate(${box.x.toFixed(1)}px, ${(box.y - 54).toFixed(1)}px)`;
+      s.maxWidth = `${box.w.toFixed(0)}px`;
+      s.opacity = wide.toFixed(2);
+      s.visibility = wide < 0.05 ? 'hidden' : 'visible';
+      if (!r.layout) {
+        r.blank.style.transform = g.transform;
+        r.blank.style.width = g.width;
+        r.blank.style.height = g.height;
+        r.blank.style.visibility = box.w < 200 ? 'hidden' : 'visible';
+        return;
+      }
+      // Every card fits in its own cell, so cards at rest cannot overlap
+      const near = smooth((cam.z - 1) / (r.middle - 1));
+      const small = Math.min(1, cam.z);
+      const cell = {
+        w: Math.min(mix(196, 290, near) * small, r.colW * cam.z - clamp(r.colW * 0.22, 20, 70) * small),
+        h: r.rowH * cam.z - 8 * small,
+        rest: Math.min(196, r.colW - clamp(r.colW * 0.22, 20, 70)),
+      };
+      // Ideas that are not reached yet are small, and grow to a card when the zoom is close
+      const later = mix(0.42, 1, near);
+      const spots = new Map(r.items.map(i => {
+        const p = this.place(r, i.cell);
+        const part = i.nd.status === 'locked' ? later : 1;
+        // A tag is as high as its title needs at rest, and grows from there
+        const rest = (cell.rest <= 116 ? [26, 26, 34, 42] : [28, 28, 38, 52])[this.linesOf(i, cell.rest)];
+        const line = Math.min(mix(rest, 150, near) * small, cell.h);
+        return [i, { x: p.x * cam.z + cam.x, y: p.y * cam.z + cam.y, w: cell.w * part, h: line * part }];
+      }));
+      // The card under the mouse opens in its place, and the cards around it make room
+      let bloom = null;
+      if (main && main.region === r && cam.z > 0.85) {
+        const at = spots.get(main);
+        const w = Math.max(at.w, main.nd.status === 'locked' ? 232 : 284);
+        const last = main.nd.status === 'locked' ? main.title : main.brief;
+        if (opening === 0 && last.offsetHeight && main.head.offsetHeight) main.brief.high = last.offsetTop + last.offsetHeight + (last === main.title ? 12 : 2);
+        const h = Math.max(at.h, clamp(main.brief.high || 120, main.peek.textContent ? 124 : 86, 230));
+        bloom = { x: clamp(at.x, w / 2 + 8, stage.w - w / 2 - 8), y: clamp(at.y, h / 2 + 8, stage.h - h / 2 - 8), w, h };
+      }
+      const parted = bloom && !calm && opening < 1 ? this.part(r, main, bloom, spots) : new Map();
+      r.items.forEach(i => {
+        const spot = spots.get(i);
+        const by = parted.get(i) || { x: 0, y: 0 };
+        let goal = i === main && bloom ? bloom : { x: spot.x + by.x, y: spot.y + by.y, w: spot.w, h: spot.h };
+        let alpha = !main || i === main || linked.has(i) ? 1 : 0.55;
+        if (opening > 0) {
+          if (i === main) goal = { x: mix(goal.x, full.x, opening), y: mix(goal.y, full.y, opening), w: mix(goal.w, full.w, opening), h: mix(goal.h, full.h, opening) };
+          else alpha = mix(alpha, 0, Math.min(1, opening * 2));
+        }
+        if (i.fresh) Object.assign(i, goal, { dx: goal.x - spot.x, dy: goal.y - spot.y, fresh: false });
+        else if (i.keep) { i.dx = i.x - spot.x; i.dy = i.y - spot.y; }
+        i.keep = false;
+        i.dx = go(i.dx, goal.x - spot.x, quick);
+        i.dy = go(i.dy, goal.y - spot.y, quick);
+        i.w = go(i.w, goal.w, quick);
+        i.h = go(i.h, goal.h, quick);
+        i.alpha = go(i.alpha, alpha, quick, 0.01);
+        i.x = spot.x + i.dx;
+        i.y = spot.y + i.dy;
+        const css = i.card.style;
+        css.transform = `translate(${(i.x - i.w / 2).toFixed(1)}px, ${(i.y - i.h / 2).toFixed(1)}px)`;
+        css.width = `${i.w.toFixed(1)}px`;
+        css.height = `${i.h.toFixed(1)}px`;
+        css.opacity = i.alpha.toFixed(2);
+        css.zIndex = i === main ? 3 : linked.has(i) ? 2 : 1;
+        css.visibility = i.alpha < 0.05 ? 'hidden' : 'visible';
+        const mark = !main || i.nd.status === 'locked' ? '' : main.needs.includes(i) ? 'in' : main.unlocks.includes(i) ? 'out' : '';
+        if (mark !== i.near) { i.near = mark; if (mark) i.card.dataset.near = mark; else delete i.card.dataset.near; }
+        i.card.classList.toggle('main', i === main);
+      });
+      this.drawLines(r, main, opening);
+    });
+    this.drawGrid(main, opening);
+    this.hud();
+    this.tell(main);
+
+    if (this.write && this.opened && !this.then) {
+      // The answer box only exists on screen once the card is large enough
+      const first = this.opened.study.querySelector('textarea, .primary');
+      if (!first || first.offsetHeight) this.write = false;
+      if (first && first.offsetHeight) first.focus({ preventScroll: true });
+    }
+    if (this.land && this.land.title.offsetHeight && !this.opened) {
+      const { land } = this;
+      this.land = null;
+      this.select(land);
+    }
+    if (moving) this.wake();
+  },
+
+  // The height of the finished panel. On the way there it must not be read from the half-open card:
+  // what a card shows depends on its size, so the two would chase each other.
+  panelHeight(item, full, done) {
+    const { study, card } = item;
+    const size = `${full.w}x${full.h}`;
+    if (done || study.high === undefined || study.size !== size) {
+      const { width, height } = card.style;
+      if (!done) { card.style.width = `${full.w}px`; card.style.height = `${full.h}px`; }
+      if (study.offsetHeight) { study.high = study.offsetTop + study.offsetHeight + 4; study.size = size; }
+      if (!done) { card.style.width = width; card.style.height = height; }
+    }
+    return study.high || full.h;
+  },
+
+  // How many lines the title takes on a tag of this width, 3 at most
+  linesOf(item, width) {
+    if (item.lines && item.lines.width === Math.round(width)) return item.lines.count;
+    if (width < 78) return 1;
+    const tiny = width <= 116;
+    const room = width - 2 - (tiny ? 25 : 35) - (width >= 134 && item.title.querySelector('.bars') ? 21 : 0);
+    this.grid.font = `500 ${tiny ? 11 : 12}px "Space Grotesk", system-ui, sans-serif`;
+    const wide = text => this.grid.measureText(text).width;
+    let count = 1;
+    let line = '';
+    (item.nd.title || '').split(' ').forEach(word => {
+      const next = line ? `${line} ${word}` : word;
+      if (line && wide(next) > room) { count++; line = word; } else line = next;
+      if (wide(line) > room) count++;
+    });
+    item.lines = { width: Math.round(width), count: Math.min(3, count) };
+    return item.lines.count;
+  },
+
+  // Room for the open card. A card never moves further than the open card would reach back,
+  // so moving the mouse onto a card that made room always lands on that card.
+  part(region, main, bloom, spots) {
+    const moves = new Map();
+    const at = spots.get(main);
+    const columns = new Map();
+    // How far a card can go before it leaves the window
+    const inside = (at, size, end, way) => Math.max(0, (way < 0 ? at : end - at) - size / 2 - 8);
+    region.items.forEach(i => {
+      if (i === main) return;
+      const col = i.cell.col - main.cell.col;
+      if (!columns.has(col)) columns.set(col, []);
+      columns.get(col).push(i);
+    });
+    [-1, 1].forEach(way => {
+      // Above and below, in the same column
+      let edge = bloom.y + way * (bloom.h / 2 + 8);
+      (columns.get(0) || []).filter(i => (spots.get(i).y - at.y) * way > 0)
+        .sort((a, b) => (spots.get(a).y - spots.get(b).y) * way)
+        .forEach(i => {
+          const s = spots.get(i);
+          const move = clamp((edge - (s.y - way * s.h / 2)) * way, 0, Math.min(bloom.h / 2 + s.h / 2, inside(s.y, s.h, this.stage.h, way)));
+          if (move) moves.set(i, { x: 0, y: way * move });
+          edge = s.y + way * (move + s.h / 2 + 6);
+        });
+      // Left and right, only the cards next to it
+      let push = 0;
+      for (let k = 1; k < region.layout.cols; k++) {
+        const row = (columns.get(way * k) || []).filter(i => Math.abs(spots.get(i).y - bloom.y) < (bloom.h + spots.get(i).h) / 2 + 6);
+        const free = k === 1 ? 0 : region.colW * this.cam.z - spots.get(main).w - 10;
+        let most = 0;
+        row.forEach(i => {
+          const s = spots.get(i);
+          const need = k === 1 ? (bloom.w + s.w) / 2 + 10 - Math.abs(s.x - bloom.x) : push - free;
+          const move = clamp(need, 0, Math.max(0, Math.min(bloom.w / 2 - s.w / 2 - 4, inside(s.x, s.w, this.stage.w, way))));
+          if (move) moves.set(i, { x: way * move, y: 0 });
+          most = Math.max(most, move);
+        });
+        push = most;
+        if (!push) break;
+      }
+    });
+    return moves;
+  },
+
+  drawLines(region, main, opening) {
+    const { cam, stage } = this;
+    // The lines of an open panel run to the edges of the window, towards the ideas they lead to
+    const exits = new Map();
+    if (main && opening > 0) {
+      const sides = [[], []];
+      region.lines.forEach(line => {
+        if (line.gone || (line.a !== main && line.b !== main)) return;
+        const other = line.a === main ? line.b : line.a;
+        const left = line.contrast ? other.cell.col < main.cell.col : line.b === main;
+        sides[left ? 0 : 1].push([line, other]);
+      });
+      sides.forEach((side, right) => {
+        const step = Math.min(110, (stage.h - 60) / side.length);
+        side.sort((p, q) => p[1].cell.y - q[1].cell.y)
+          .forEach(([line], k) => exits.set(line, { x: right ? stage.w + 6 : -6, y: stage.h / 2 + (k - (side.length - 1) / 2) * step, right }));
+      });
+    }
+    region.lines.forEach(line => {
+      const { a, b, group } = line;
+      const draw = d => { for (const path of (group.classList.contains('lit') ? group.children : [group.firstChild])) path.setAttribute('d', d); };
+      const lit = main && !line.gone && cam.z > 0.85 && (a === main || b === main);
+      const look = `${line.look}${lit ? ` lit ${stateOf(main.nd) === 'due' ? 'alarm' : line.contrast ? '' : a === main ? 'out' : 'in'}` : ''}`;
+      if (look !== line.seen) { line.seen = look; group.setAttribute('class', look); }
+      const beside = line.contrast && Math.abs(a.cell.col - b.cell.col) < 1;
+      const plain = line.contrast ? 0.6 : main ? 0.8 : 1;
+      // A line between two cards of one column changes its shape on the way, so it fades out and in again
+      const seen = lit && beside ? Math.abs(1 - 2 * opening) : lit ? 1 : plain * mix(1, 0.7, opening);
+      group.style.opacity = line.gone ? 0 : seen.toFixed(2);
+      const [l, r] = line.contrast && a.x > b.x ? [b, a] : [a, b];
+      let start = { x: l.x + l.w / 2, y: l.y };
+      let end = { x: r.x - r.w / 2, y: r.y };
+      const exit = exits.get(line);
+      const pull = beside ? 1 : opening;
+      if (exit && (!beside || opening > 0.5)) {
+        const door = { x: main.x + (exit.right ? 1 : -1) * main.w / 2, y: main.y };
+        const [from, to] = exit.right ? [door, exit] : [exit, door];
+        start = { x: mix(start.x, from.x, pull), y: mix(start.y, from.y, pull) };
+        end = { x: mix(end.x, to.x, pull), y: mix(end.y, to.y, pull) };
+      } else if (beside) {
+        // In the same column: bend around the left side
+        const x = Math.min(l.x - l.w / 2, r.x - r.w / 2);
+        const bend = 34 * Math.min(1, cam.z);
+        draw(`M${l.x - l.w / 2},${l.y} C${x - bend},${l.y} ${x - bend},${r.y} ${r.x - r.w / 2},${r.y}`);
+        return;
+      }
+      const points = [start, ...line.lanes.map((cell, k) => {
+        const p = this.place(region, cell);
+        const t = exit ? opening : 0;
+        const part = (k + 1) / (line.lanes.length + 1);
+        return { x: mix(p.x * cam.z + cam.x, mix(start.x, end.x, part), t), y: mix(p.y * cam.z + cam.y, mix(start.y, end.y, part), t) };
+      }), end];
+      let d = `M${start.x.toFixed(1)},${start.y.toFixed(1)}`;
+      points.slice(1).forEach((p, k) => {
+        const q = points[k];
+        const half = (p.x - q.x) / 2;
+        d += ` C${(q.x + half).toFixed(1)},${q.y.toFixed(1)} ${(p.x - half).toFixed(1)},${p.y.toFixed(1)} ${p.x.toFixed(1)},${p.y.toFixed(1)}`;
+      });
+      draw(d);
+    });
+  },
+
+  // Dots and crosses that belong to the plane. They bend a little around the mouse.
+  drawGrid(main, opening) {
+    const { grid: ctx, cam, stage, lens } = this;
+    const sharp = ctx.canvas.width / stage.w;
+    ctx.setTransform(sharp, 0, 0, sharp, 0, 0);
+    ctx.clearRect(0, 0, stage.w, stage.h);
+    const px = 1 / sharp;
+    const reach = Math.min(150, stage.w * 0.3);
+    const base = 18;
+    const ratio = 4;
+    const least = 13;
+    const step = base * ratio ** Math.ceil(Math.log(least / (base * cam.z)) / Math.log(ratio)) * cam.z;
+    const fine = Math.sqrt(clamp(Math.log(step / least) / Math.log(ratio), 0, 1));
+    const spot = (x, y) => {
+      const dx = x - lens.x;
+      const dy = y - lens.y;
+      const d = Math.hypot(dx, dy);
+      if (lens.power < 0.02 || d >= reach || d < 1) return [x, y, 0];
+      const push = Math.sin((1 - d / reach) * Math.PI) * 9 * lens.power;
+      return [x + (dx / d) * push, y + (dy / d) * push, smooth(1 - d / reach) * lens.power];
+    };
+    const paint = (glow, rest, lift) => {
+      ctx.fillStyle = glow > 0.1 ? `rgba(56, 232, 255, ${(rest + glow * lift).toFixed(3)})` : `rgba(162, 194, 230, ${rest.toFixed(3)})`;
+    };
+    const first = v => Math.floor(-v / step);
+    for (let i = first(cam.x); i * step + cam.x < stage.w; i++) {
+      for (let j = first(cam.y); j * step + cam.y < stage.h; j++) {
+        const cross = i % ratio === 0 && j % ratio === 0;
+        if (!cross && fine < 0.1) continue;
+        const [x, y, glow] = spot(i * step + cam.x, j * step + cam.y);
+        const rx = Math.round(x * sharp) / sharp;
+        const ry = Math.round(y * sharp) / sharp;
+        if (cross) {
+          paint(glow, 0.14 + 0.09 * fine, 0.3);
+          ctx.fillRect(rx - 2, ry, 4 + px, px);
+          ctx.fillRect(rx, ry - 2, px, 4 + px);
+        } else {
+          paint(glow, 0.1 * fine, 0.22);
+          ctx.fillRect(rx, ry, px, px);
+        }
+      }
+    }
+    const tone = main && stateOf(main.nd) === 'due' ? '255, 90, 74' : '56, 232, 255';
+    ctx.lineWidth = px;
+    if (lens.power > 0.02 && opening < 0.5) {
+      const line = alpha => { ctx.strokeStyle = `rgba(${tone}, ${(alpha * lens.power * (1 - opening * 2)).toFixed(3)})`; };
+      line(0.24);
+      for (let q = 0; q < 4; q++) {
+        ctx.beginPath();
+        ctx.arc(lens.x, lens.y, reach, q * Math.PI / 2 + 0.28, (q + 1) * Math.PI / 2 - 0.28);
+        ctx.stroke();
+      }
+      line(0.34);
+      ctx.beginPath();
+      for (let k = 0; k < 24; k++) {
+        const turn = k * Math.PI / 12;
+        const long = k % 6 === 0;
+        ctx.moveTo(lens.x + Math.cos(turn) * (reach - (long ? 6 : 2.5)), lens.y + Math.sin(turn) * (reach - (long ? 6 : 2.5)));
+        ctx.lineTo(lens.x + Math.cos(turn) * (reach + (long ? 2 : 0)), lens.y + Math.sin(turn) * (reach + (long ? 2 : 0)));
+      }
+      ctx.stroke();
+    }
+    // Brackets around the card in hand
+    if (main && cam.z > 0.85) {
+      const [x, y, w, h] = [main.x - main.w / 2 - 5, main.y - main.h / 2 - 5, main.w + 10, main.h + 10];
+      ctx.strokeStyle = `rgba(${tone}, 0.8)`;
+      ctx.beginPath();
+      [[x, y, 1, 1], [x + w, y, -1, 1], [x, y + h, 1, -1], [x + w, y + h, -1, -1]].forEach(([cx, cy, sx, sy]) => {
+        ctx.moveTo(cx, cy + 8 * sy);
+        ctx.lineTo(cx, cy);
+        ctx.lineTo(cx + 8 * sx, cy);
+      });
+      ctx.stroke();
+    }
+  },
+
+  // The strip under the canvas: where you are, or the card in hand
+  tell(main) {
+    const percent = `${Math.round(this.cam.z * 100)}%`;
+    if ($('zoomNow').textContent !== percent) $('zoomNow').textContent = percent;
+    const region = main ? main.region : this.level === 'topic' ? this.region() : null;
+    const said = main ? main.seen + main.key : region ? region.slug + this.rev : `all ${this.rev}`;
+    if (said === this.said) return;
+    this.said = said;
+    const learned = list => list.filter(n => ['due', 'known', 'learning'].includes(n.status)).length;
+    const parts = [];
+    if (main) {
+      const look = stateOf(main.nd);
+      const state = make('b', '', STATUS[look]);
+      state.dataset.look = look;
+      parts.push(state);
+      if (main.nd.title) parts.push(make('em', '', main.nd.title));
+      parts.push(main.when);
+    } else if (region) {
+      const { nodes } = region.topic;
+      parts.push(make('b', '', 'Topic'), make('em', 'phone', region.topic.title), nodes.length ? `${learned(nodes)} of ${plural(nodes.length, 'idea', 'ideas')} learned` : 'Not planned yet');
+    } else {
+      const nodes = this.world.topics.flatMap(t => t.nodes);
+      parts.push(make('b', '', 'All topics'), `${plural(this.world.topics.length, 'topic', 'topics')}, ${plural(learned(nodes), 'idea', 'ideas')} learned`);
+    }
+    $('now').replaceChildren(...parts);
+  },
+
+  // ---- Top bar ----
+
+  hud() {
+    const { queue, waiting } = this.world;
+    const item = this.then || this.opened;
+    const region = item ? item.region : this.level === 'topic' ? this.region() : null;
+    const state = JSON.stringify([region && region.slug, region && region.topic.title, item && item.key, queue.length, waiting, this.rev, this.regions.size]);
+    if (state === this.hudState) return;
+    this.hudState = state;
+    const crumb = (text, act) => {
+      const b = make('button', 'plain');
+      b.appendChild(make('span', '', text));
+      if (act) b.onclick = act;
+      return b;
+    };
+    const parts = [crumb('All topics', () => this.look(this.worldView()))];
+    if (region) parts.push(make('span', '', '/'), crumb(region.topic.title, () => this.look(this.topicView(region))));
+    if (item) parts.push(make('span', 'here', '/'), Object.assign(crumb(item.nd.title), { className: 'plain here' }));
+    const last = parts[parts.length - 1];
+    last.setAttribute('aria-current', 'location');
+    $('crumbs').replaceChildren(...parts);
+    const count = kind => queue.filter(q => q.kind === kind).length;
+    [['goDue', 'Review', 'due'], ['goReady', 'Learn', 'ready']].forEach(([id, word, kind]) => {
+      $(id).replaceChildren(word, ' ', make('b', '', String(count(kind))));
+      $(id).disabled = !count(kind);
+      $(id).setAttribute('aria-label', kind === 'due' ? `Start reviewing, ${plural(count(kind), 'review', 'reviews')} due` : `Learn something new, ${plural(count(kind), 'idea', 'ideas')} ready`);
+    });
+    $('waitingBtn').hidden = !waiting;
+    const { grading, grader } = this.world;
+    const wait = grading ? 'being graded' : 'waiting for grading';
+    $('waitingBtn').classList.toggle('busy', !!grading);
+    $('waitingBtn').replaceChildren(make('b', '', String(grading || waiting)), make('span', '', wait));
+    $('waitingBtn').setAttribute('aria-label', `${plural(grading || waiting, 'answer', 'answers')} ${wait}`);
+    const note = make('p');
+    if (!grader) note.append(make('strong', '', 'Your answers wait for grading'), 'Open Claude and run ', make('code', '', '/review'), '. This page updates by itself, and new ideas open when the answers before them are graded right.');
+    else if (grading) note.append(make('strong', '', 'Claude is grading'), 'This takes a few seconds for each answer. You can go on studying.');
+    else note.append(make('strong', '', 'Your answers wait for grading'), 'They were not graded when you wrote them.');
+    $('waitingInfo').replaceChildren(note);
+    if (grader && grading < waiting) {
+      const all = make('button', '', 'Grade them now');
+      all.onclick = () => { $('waitingInfo').hidePopover(); this.grade(); };
+      $('waitingInfo').appendChild(all);
+    }
+    const hash = item ? `#${encodeURIComponent(region.slug)}/${encodeURIComponent(item.id)}` : region ? `#${encodeURIComponent(region.slug)}` : '';
+    history.replaceState(null, '', hash || location.pathname);
+  },
+
+  // ---- Studying ----
+
+  // The next question. It stays in the topic in view while that topic has one.
+  nextOf(kind) {
+    const queue = this.world.queue.filter(q => !kind || q.kind === kind);
+    const now = this.then || this.opened;
+    const at = now ? queue.findIndex(q => keyOf(q.topic, q.node) === now.key) : -1;
+    const line = queue.slice(at + 1).concat(queue.slice(0, Math.max(0, at)));
+    const region = now ? now.region : this.level === 'topic' ? this.region() : null;
+    const pick = (region && line.find(q => q.topic === region.slug)) || line[0];
+    return pick && { ...pick, item: this.items.get(keyOf(pick.topic, pick.node)) };
+  },
+
+  next(kind) {
+    const pick = kind ? this.nextOf(kind) : this.nextOf('due') || this.nextOf('ready');
+    if (pick) this.open(pick.item, true);
+    else if (this.opened && owes(this.opened.nd)) toast('This is the last one.');
+    else if (!this.world.waiting) toast('Nothing to study right now.');
+    else if (this.world.grading) toast('Nothing left to study now. New ideas may open when your answers are graded.');
+    else toast(`Nothing left to study now. ${this.world.grader ? 'Some answers still wait for grading: see the top bar.' : 'Run /review in Claude to grade your answers.'}`);
+  },
+
+  // Ask Claude to grade one saved answer, or all of them
+  async grade(item) {
+    try {
+      await api('/api/grade', item ? { topic: item.region.slug, node: item.id } : {});
+      await this.load();
+    } catch (err) { toast(`Grading could not start: ${err.message}`); }
+  },
+
+  // The way on from an answer: the next question, or back to the topic
+  onward() {
+    const next = this.nextOf('due') || this.nextOf('ready');
+    const left = next ? this.world.queue.filter(q => q.kind === next.kind).length : 0;
+    const on = make('button', 'primary', next ? (next.kind === 'due' ? `Next review, ${left} left` : 'Learn the next idea') : 'Back to the topic');
+    on.onclick = () => (this.nextOf() ? this.next() : this.out());
+    return on;
+  },
+
+  studyCard(item) {
+    if (item.stale && this.opened !== item) { item.stale = false; item.study.replaceChildren(); }
+    if (item.study.childElementCount) return;
+    const { nd } = item;
+    if (nd.status === 'locked') return;
+    const study = make('div', 'work');
+    this.sideOf(item);
+    item.study.append(study, item.side);
+    const section = (name, text, cls = 'prose') => {
+      if (!text) return [];
+      const box = make('div');
+      box.append(make('h3', '', name), make('p', cls, text));
+      return [box];
+    };
+    const ask = (probe, level) => {
+      const box = make('div', 'ask');
+      if (LEVEL[level]) {
+        const tag = make('h3', '', LEVEL[level][0]);
+        tag.appendChild(make('span', '', LEVEL[level][1]));
+        box.appendChild(tag);
+      }
+      box.appendChild(make('p', 'question', probe));
+      return box;
+    };
+    // An answer that was not right yet can be given again at once, without waiting for the next review
+    const tryAgain = () => {
+      const again = make('button', '', 'Try again');
+      again.onclick = () => { item.again = true; item.judged = false; this.redraw(item); };
+      return again;
+    };
+    const canRetry = nd.status === 'learning';
+    const teachMe = () => {
+      const teach = make('button', 'primary', 'Teach me this');
+      teach.onclick = () => this.teach(item, true);
+      return teach;
+    };
+    // A new idea is taught before its question is asked. A review asks at once: remembering is the exercise
+    if (nd.status === 'ready' && !nd.waiting && !item.lesson) {
+      study.appendChild(make('p', 'prose', 'Opening the lesson…'));
+      this.teach(item);
+      return;
+    }
+    if (item.lesson) {
+      study.appendChild(this.lessonWay(item));
+      if (item.lesson.step !== 'question') { this.lessonStep(item, study, section, ask); return; }
+    }
+    if (owes(nd) || (item.again && canRetry)) {
+      study.appendChild(this.answerForm(item, ask(nd.probe, nd.level)));
+      return;
+    }
+    if (nd.waiting) {
+      const acts = make('div', 'acts');
+      acts.appendChild(this.onward());
+      if (this.world.grader && !nd.grading) {
+        const again = make('button', '', nd.failed ? 'Try grading again' : 'Grade it now');
+        again.onclick = () => this.grade(item);
+        acts.appendChild(again);
+      }
+      const how = nd.grading ? make('p', 'prose busy-text', 'Claude is grading your answer. Compare the two while you wait, or go on.')
+        : nd.failed ? make('p', 'oops', `This answer was not graded. ${nd.failed}`)
+        : make('p', 'prose', this.world.grader ? 'Compare the two. This answer is not graded yet.' : 'Compare the two. Your answer is graded when you run /review in Claude.');
+      how.setAttribute('role', 'status');
+      study.append(ask(nd.probe, nd.level), ...section('Your answer', nd.words || 'You did not remember this one.'), ...section('The idea', nd.claim, 'claim'), how, acts);
+      return;
+    }
+    const verdict = [];
+    if (nd.graded) {
+      const [box] = section('How it was graded', ' ', 'prose verdict');
+      box.lastChild.dataset.score = nd.graded.score;
+      box.lastChild.replaceChildren(make('strong', '', VERDICT[nd.graded.score] || ''), nd.graded.why || '');
+      verdict.push(box);
+    }
+    if (item.judged) {
+      const acts = make('div', 'acts');
+      const on = this.onward();
+      if (nd.graded.score < 3) { acts.appendChild(teachMe()); on.className = ''; }
+      if (canRetry) acts.appendChild(tryAgain());
+      acts.appendChild(on);
+      study.append(ask(nd.graded.probe || nd.probe, nd.graded.level), ...section('Your answer', nd.graded.words || 'You did not remember this one.'), ...verdict, ...section('The idea', nd.claim, 'claim'), acts);
+      return;
+    }
+    // The last question was a harder one: show it with its own answer, apart from the words about the idea
+    const last = nd.graded && nd.graded.harder ? [ask(nd.graded.probe, nd.graded.level), ...section('Your answer', nd.graded.words || 'You did not remember this one.')] : [];
+    study.append(...section('The idea', nd.claim || 'This idea has not been tested yet.', 'claim'), ...section('How it comes about', nd.discovery), ...section('Your own words, last time', nd.words), ...last, ...verdict, ...(last.length ? [] : section('The question', nd.probe)));
+    if (canRetry) {
+      const acts = make('div', 'acts');
+      acts.append(teachMe(), tryAgain());
+      study.appendChild(acts);
+    } else if (nd.taught && nd.status === 'known') {
+      const acts = make('div', 'acts');
+      const see = make('button', '', 'See the lesson');
+      see.onclick = () => this.teach(item);
+      acts.appendChild(see);
+      study.appendChild(acts);
+    }
+    if (nd.note) {
+      const link = make('a', '', 'Open the note in Obsidian');
+      link.href = nd.note;
+      study.appendChild(link);
+    }
+  },
+
+  // ---- Lessons ----
+
+  // `missed`: teach what was missing in the last answer, instead of the whole idea from the start
+  async teach(item, missed) {
+    if (item.fetching) return;
+    item.fetching = true;
+    try {
+      const { node } = await api(`/api/node?topic=${encodeURIComponent(item.region.slug)}&node=${encodeURIComponent(item.id)}`);
+      const lesson = node.lesson || { idea: node.unconditional_truth || node.claim, why: node.motivated_discovery };
+      const steps = [missed ? 'missed' : lesson.problem && 'problem', 'idea', lesson.exercise && 'together', item.nd.status !== 'known' && 'question'].filter(Boolean);
+      item.lesson = { ...lesson, steps, step: steps[0], missed, talks: {} };
+      item.judged = false;
+      this.redraw(item);
+    } catch (err) { toast(`The lesson could not be opened: ${err.message}`); }
+    item.fetching = false;
+  },
+
+  // Where the learner is in the lesson. Earlier steps can be opened again
+  lessonWay(item) {
+    const { lesson } = item;
+    const way = make('ol', 'way');
+    const here = lesson.steps.indexOf(lesson.step);
+    lesson.steps.forEach((step, i) => {
+      const b = make('button', '', STEP[step]);
+      b.disabled = i >= here;
+      if (i === here) b.setAttribute('aria-current', 'step');
+      b.onclick = () => this.lessonGo(item, step);
+      const li = make('li');
+      li.appendChild(b);
+      way.appendChild(li);
+    });
+    return way;
+  },
+
+  lessonGo(item, step) {
+    if (step) {
+      item.lesson.step = step;
+      if (step === 'question' && item.nd.status === 'learning') item.again = true;
+    } else item.lesson = null;
+    this.redraw(item);
+  },
+
+  lessonStep(item, study, section, ask) {
+    const { lesson, nd } = item;
+    const { step, steps } = lesson;
+    const next = steps[steps.indexOf(step) + 1];
+    const acts = make('div', 'acts stay');
+    const go = (text, to, main) => {
+      const b = make('button', main ? 'primary' : '', text);
+      b.onclick = () => this.lessonGo(item, to);
+      acts.appendChild(b);
+      return b;
+    };
+    const NEXT = { idea: 'Show me the idea', together: 'Try one together', question: 'I am ready for the question' };
+    const onward = main => go(next ? NEXT[next] : 'Done', next, main);
+    if (step === 'problem') {
+      study.append(...section('A problem', lesson.problem, 'claim'));
+      this.talk(item, study, acts, { step: 'guess', ask: lesson.guess, label: 'Your guess', hint: 'A guess is enough. It is not graded.', help: lesson.hint, send: 'Send my guess', onward });
+      if (!lesson.talks.guess && steps.includes('question')) go('I know this already', 'question').classList.add('plain', 'end');
+    } else if (step === 'missed') {
+      study.append(ask(nd.graded.probe || nd.probe, nd.graded.level), ...section('Your answer', nd.graded.words || 'You did not remember this one.'));
+      this.talk(item, study, acts, { step: 'missed', label: 'What was missing', help: nd.graded.why, onward });
+    } else if (step === 'idea') {
+      study.append(...section('The idea', lesson.idea, 'claim'));
+      if (lesson.drawing) {
+        // As an image: whatever the file holds, it cannot run anything
+        const img = make('img', 'drawing');
+        img.alt = 'Drawing of the idea';
+        img.onload = () => this.wake();
+        img.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(lesson.drawing)}`;
+        study.appendChild(img);
+      }
+      if ((lesson.examples || []).length) {
+        const [box] = section('Examples', ' ');
+        const list = make('dl', 'examples');
+        lesson.examples.forEach(e => list.append(make('dt', '', e.show), make('dd', '', e.say)));
+        box.lastChild.replaceWith(list);
+        study.appendChild(box);
+      }
+      study.append(...section('Why it is like this', lesson.why));
+      onward(true);
+    } else {
+      this.talk(item, study, acts, { step: 'together', ask: lesson.exercise.ask, label: 'Your try', hint: 'Not graded. You can look back at the idea.', help: lesson.exercise.hint, answer: lesson.exercise.answer, send: 'Check it', onward });
+    }
+    study.appendChild(acts);
+  },
+
+  // One exchange with the teacher: the learner tries, Claude replies. Without Claude the lesson's own hint and answer help
+  talk(item, study, acts, { step, ask, label, hint, help, answer, send, onward }) {
+    const { lesson } = item;
+    const live = this.world.grader;
+    const talk = lesson.talks[step];
+    const say = async (text, attempt) => {
+      const mine = lesson.talks[step] = { text, attempt, busy: true };
+      this.redraw(item);
+      let got = {};
+      try {
+        const { id } = await api('/api/tutor', { topic: item.region.slug, node: item.id, step, text, attempt });
+        do { await new Promise(r => setTimeout(r, 300)); got = await api(`/api/tutor?id=${id}`); } while (!got.done);
+      } catch (err) { got = { failed: err.message }; }
+      Object.assign(mine, { busy: false, reply: got.reply, right: got.right, failed: got.failed });
+      if (item.lesson === lesson && lesson.talks[step] === mine && (lesson.step === step || (step === 'guess' && lesson.step === 'problem'))) this.redraw(item);
+    };
+    if (step === 'missed' && !talk && live) { say('', 1); return; }
+    if (ask) study.appendChild(make('p', 'question', ask));
+    if (ask && (!talk || talk.again)) {
+      const form = make('form', 'study-form');
+      const text = make('textarea');
+      text.name = 'attempt';
+      text.id = `${step}-${item.key}`;
+      text.rows = 2;
+      text.maxLength = 1200;
+      text.placeholder = hint;
+      text.value = drafts.get(item.key)[step] || '';
+      text.oninput = () => drafts.set(item.key, { [step]: text.value });
+      const head = make('div', 'label');
+      const l = make('label', '', label);
+      l.htmlFor = text.id;
+      head.appendChild(l);
+      form.append(head, text);
+      if (talk && talk.reply) form.append(this.reply(talk));
+      const main = make('button', 'primary', send);
+      main.type = 'submit';
+      main.onclick = () => form.requestSubmit();
+      form.onsubmit = e => {
+        e.preventDefault();
+        const tried = text.value.trim();
+        if (!tried) { text.focus(); return; }
+        const attempt = (talk ? talk.attempt : 0) + 1;
+        if (live) say(tried, attempt);
+        else { lesson.talks[step] = { text: tried, attempt, reply: answer || help }; this.redraw(item); }
+      };
+      study.appendChild(form);
+      acts.appendChild(main);
+      if (help) {
+        const stuck = make('button', '', step === 'guess' ? 'I have no idea' : 'Give me a hint');
+        stuck.onclick = () => { lesson.talks[step] = { attempt: talk ? talk.attempt : 0, reply: help, right: 'hint', again: true }; this.redraw(item); };
+        if (!talk || talk.right !== 'hint') acts.appendChild(stuck);
+      }
+      if (talk) onward(false);
+      return;
+    }
+    const box = make('div');
+    if (talk && talk.text) box.append(make('h3', '', label), make('p', 'prose', talk.text));
+    if (box.childElementCount) study.appendChild(box);
+    if (talk && talk.busy) {
+      const wait = make('p', 'prose busy-text thinking', step === 'missed' ? 'Claude is looking at your answer…' : 'Claude is reading it…');
+      wait.setAttribute('role', 'status');
+      study.appendChild(wait);
+      return;
+    }
+    const failed = talk && talk.failed;
+    if (failed) study.appendChild(make('p', 'oops', `Claude did not reply. ${failed}`));
+    study.appendChild(this.reply(talk && talk.reply ? talk : { reply: answer || help }, step === 'missed' && label));
+    const done = !talk || step === 'missed' || failed || talk.right === 'yes' || talk.right === undefined;
+    if (!done && talk.attempt < 3) {
+      const again = make('button', 'primary', step === 'guess' ? 'Guess again' : 'Try again');
+      again.onclick = () => { talk.again = true; this.redraw(item); };
+      acts.appendChild(again);
+      onward(false);
+    } else onward(true);
+  },
+
+  reply({ reply, right }, title) {
+    const box = make('div', 'reply');
+    box.dataset.right = right;
+    box.setAttribute('role', 'status');
+    box.append(make('h3', '', title || (right === 'hint' ? 'A hint' : { yes: 'You have it', partly: 'You are close', no: 'Not yet' }[right] || 'Compare')), make('p', '', reply || 'Look at the idea next.'));
+    return box;
+  },
+
+  // Beside the question: how strong the memory is, and the ideas around this one
+  sideOf(item) {
+    const { nd, side } = item;
+    const seen = JSON.stringify([nd.memory, nd.reps, nd.due, nd.status, nd.harder, nd.levels, [...item.needs, ...item.unlocks, ...item.contrasts].map(i => i.seen)]);
+    if (seen === item.sideSeen) return;
+    item.sideSeen = seen;
+    side.replaceChildren();
+    const section = (name, extra) => {
+      const box = make('div');
+      const head = make('h3', '', name);
+      if (extra) head.appendChild(make('span', '', extra));
+      box.appendChild(head);
+      side.appendChild(box);
+      return box;
+    };
+    if (nd.reps) {
+      const box = section('Memory');
+      const row = (name, value, part) => {
+        const line = make('div', part === undefined ? 'meter plainly' : 'meter');
+        line.appendChild(make('span', '', name));
+        if (part !== undefined) {
+          const track = make('span', 'track');
+          const bar = make('i');
+          bar.style.width = `${Math.round(part * 100)}%`;
+          track.appendChild(bar);
+          line.appendChild(track);
+        }
+        line.appendChild(make('span', '', value));
+        box.appendChild(line);
+      };
+      if (nd.memory !== null) row('Recall chance', `${Math.round(nd.memory * 100)}%`, nd.memory);
+      row('Reviews done', String(nd.reps));
+      if (nd.harder) row('Harder questions', `${nd.harder.passed} of ${nd.harder.asked} right`);
+      if (nd.due) row(nd.status === 'due' ? 'Due since' : 'Next review', day(nd.due));
+    }
+    const steps = Object.entries(nd.levels || {});
+    if (steps.length) {
+      const box = section('Steps');
+      const next = steps.find(([, right]) => !right);
+      steps.forEach(([level, right]) => {
+        const line = make('div', 'meter plainly step');
+        line.dataset.right = right;
+        line.append(make('span', '', LEVEL[level][0]), make('span', '', right ? 'Right' : next[0] === level ? 'Next' : 'Later'));
+        box.appendChild(line);
+      });
+    }
+    const list = (name, items, arrow) => {
+      if (!items.length) return;
+      const box = section(name, arrow);
+      const open = items.filter(i => i.nd.title).sort((a, b) => a.cell.y - b.cell.y);
+      open.forEach(i => {
+        const b = make('button', 'jump');
+        const look = stateOf(i.nd);
+        b.dataset.look = look;
+        b.append(glyph(look), make('span', '', i.nd.title), make('small', '', STATUS[look]));
+        b.onclick = () => this.open(i, owes(i.nd));
+        box.appendChild(b);
+      });
+      const hidden = items.length - open.length;
+      if (hidden) {
+        const b = make('button', 'jump');
+        b.disabled = true;
+        b.append(glyph('locked'), make('span', '', `${plural(hidden, 'idea', 'ideas')} not reached yet`));
+        box.appendChild(b);
+      }
+    };
+    list('Builds on', item.needs, `← ${item.needs.length}`);
+    list('Opens the way to', item.unlocks, `${item.unlocks.length} →`);
+    list('Easy to confuse with', item.contrasts.filter(i => i.nd.title && !item.needs.includes(i) && !item.unlocks.includes(i)), '');
+  },
+
+  redraw(item) {
+    item.study.replaceChildren();
+    item.study.high = undefined;
+    this.studyCard(item);
+    item.inner.scrollTop = 0;
+    this.wake();
+    const first = item.study.querySelector('textarea, .primary');
+    if (first && this.opened === item) {
+      if (first.offsetHeight) first.focus({ preventScroll: true });
+      else this.write = true; // the card is still growing
+    }
+  },
+
+  answerForm(item, question) {
+    const { nd, key } = item;
+    const draft = drafts.get(key);
+    const form = make('form', 'study-form');
+    const field = (name, label, rows, hint) => {
+      const box = make('div');
+      const head = make('div', 'label');
+      const text = make('textarea');
+      text.id = `${name}-${key}`;
+      text.name = name;
+      text.rows = rows;
+      text.placeholder = hint;
+      text.value = draft[name] || '';
+      text.oninput = () => { drafts.set(key, { [name]: text.value }); this.wake(); };
+      const l = make('label', '', label);
+      l.htmlFor = text.id;
+      head.appendChild(l);
+      box.append(head, text);
+      return { box, head, text };
+    };
+    const answer = field('production', 'Your answer', 4, 'In your own words, from memory');
+    answer.text.maxLength = 2400;
+    const think = field('thinking', 'Think Out Loud', 2, 'Why this answer? What are you unsure about?');
+    const speak = make('button', 'plain', 'Dictate');
+    speak.onclick = () => toggleDictation(speak, think.text);
+    think.head.appendChild(speak);
+    const sure = make('fieldset', 'sure');
+    sure.appendChild(make('legend', '', 'How sure are you?'));
+    SURE.forEach(([name, part], i) => {
+      const l = make('label');
+      const r = make('input');
+      r.type = 'radio';
+      r.name = 'confidence';
+      r.value = i + 1;
+      r.checked = (draft.confidence || 3) === i + 1;
+      r.onchange = () => drafts.set(key, { confidence: i + 1 });
+      l.append(r, name, make('small', '', part));
+      sure.appendChild(l);
+    });
+    const oops = make('p', 'oops');
+    oops.setAttribute('role', 'alert');
+    oops.hidden = true;
+    const acts = make('div', 'acts');
+    const commit = make('button', 'primary', 'Commit answer');
+    commit.type = 'submit';
+    acts.appendChild(commit);
+    if (nd.status === 'due') {
+      const forgot = make('button', '', 'I don’t remember');
+      forgot.onclick = () => this.commit(item, form, false);
+      acts.appendChild(forgot);
+    } else {
+      const read = make('button', '', 'Back to the lesson');
+      read.onclick = () => { item.again = false; if (item.lesson) this.lessonGo(item, 'idea'); else this.teach(item, true); };
+      acts.appendChild(read);
+    }
+    const skip = make('button', 'plain end', 'Skip');
+    skip.onclick = () => this.next(nd.status);
+    if (item.again) {
+      skip.textContent = 'Not now';
+      skip.onclick = () => { item.again = false; item.lesson = null; this.redraw(item); };
+    }
+    acts.appendChild(skip);
+    form.append(question, answer.box, think.box, sure, oops, acts);
+    [...form.children].slice(1).forEach(el => { el.style.marginTop = '16px'; });
+    form.onsubmit = e => { e.preventDefault(); this.commit(item, form, true); };
+    return form;
+  },
+
+  async commit(item, form, produced) {
+    const { nd, region, key } = item;
+    const oops = form.querySelector('.oops');
+    const say = text => { oops.textContent = text; oops.hidden = !text; this.wake(); };
+    const production = form.production.value.trim();
+    if (produced && !production) {
+      say(nd.status === 'due' ? 'Write an answer first, or choose “I don’t remember”.' : 'Write an answer first.');
+      form.production.focus();
+      return;
+    }
+    if (form.busy) return;
+    form.busy = true;
+    if (recognition) recognition.stop();
+    try {
+      await api('/api/stash', {
+        topic: region.slug,
+        node: item.id,
+        production: produced ? production : '',
+        thinking: form.thinking.value.trim() || null,
+        confidence: produced ? Number(form.confidence.value) : 1,
+        probe: nd.probe,
+        kind: item.again ? 'relearn' : nd.action || (nd.status === 'due' ? 'review' : 'encode'),
+        produced,
+      });
+      drafts.drop(key);
+      item.again = false;
+      item.lesson = null;
+      item.sent = true;
+      await this.load();
+      item.sent = false;
+      item.inner.scrollTop = 0;
+      if (this.opened === item) item.study.querySelector('.primary').focus({ preventScroll: true });
+    } catch (err) {
+      form.busy = item.sent = false;
+      say(`Your answer was not saved: ${err.message}`);
+    }
+  },
+
+  // ---- Keyboard ----
+
+  // Left and right follow the prerequisites, up and down stay in the column
+  step(here, dx, dy) {
+    const closest = list => list.sort((a, b) => Math.abs(a.cell.y - here.cell.y) - Math.abs(b.cell.y - here.cell.y))[0];
+    const all = here.region.items.filter(i => i !== here);
+    if (dy) return closest(all.filter(i => i.cell.col === here.cell.col && (i.cell.y - here.cell.y) * dy > 0));
+    return closest((dx < 0 ? here.needs : here.unlocks).slice()) || closest(all.filter(i => i.cell.col === here.cell.col + dx));
+  },
+
+  select(item) {
+    if (this.opened) {
+      if (item.nd.status === 'locked') { toast('You have not reached that idea yet.'); return; }
+      this.open(item);
+    }
+    this.items.forEach(i => { i.title.tabIndex = i === item ? 0 : -1; });
+    if (!this.opened) {
+      this.hover = item;
+      this.pointed = false;
+      if (this.focus) this.focus = item.nd.status === 'locked' ? null : item;
+      if (this.aim.z > 1.01) {
+        const p = this.place(item.region, item.cell);
+        this.aim.x = this.stage.w / 2 - p.x * this.aim.z;
+        this.aim.y = this.stage.h / 2 - p.y * this.aim.z;
+        this.keepInside();
+      }
+    }
+    item.title.focus({ preventScroll: true });
+    this.wake();
+  },
+
+  onKey(e) {
+    if (document.querySelector('dialog[open]')) return false;
+    const typing = e.target.closest && e.target.closest('textarea, input[type="text"]');
+    const open = this.opened;
+    const form = open && open.study.querySelector('form');
+    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { if (form) form.requestSubmit(); return !!form; }
+    if (e.altKey && e.code === 'KeyN') { this.next(); return true; }
+    if (e.altKey && form && form.confidence && /^Digit[1-4]$/.test(e.code)) { form.confidence[Number(e.code.slice(5)) - 1].click(); return true; }
+    if (e.key === 'Escape') {
+      if (document.querySelector('.menu:popover-open')) return false;
+      this.out();
+      return true;
+    }
+    if (typing || e.ctrlKey || e.metaKey || e.altKey) return false;
+    if (e.key === '/') { openFind(); return true; }
+    if (e.key === '?') { $('keysBox').showModal(); return true; }
+    if (e.key === 'n' || e.key === 'N') { this.next(); return true; }
+    if (e.key === '+' || e.key === '=' || e.key === '-') {
+      const at = this.focus || this.hover;
+      this.zoomBy(e.key === '-' ? 1 / 1.45 : 1.45, at && { x: at.x, y: at.y });
+      return true;
+    }
+    const move = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
+    if (!move || (e.target.closest && e.target.closest('.sure, .bar, .menu'))) return false;
+    if (this.level === 'world') {
+      const signs = [...this.regions.values()].map(r => r.sign);
+      const k = signs.indexOf(document.activeElement);
+      if (signs.length) signs[clamp(k + move[0] + move[1], 0, signs.length - 1)].focus({ preventScroll: true });
+      return true;
+    }
+    if (open && move[1]) { open.inner.scrollBy({ top: move[1] * 70 }); return true; }
+    const card = document.activeElement.closest('.card');
+    const here = open || (card && this.items.get(card.dataset.key)) || this.hover;
+    if (here && !here.nd) return false;
+    const next = here ? this.step(here, move[0], move[1]) : this.region().items[0];
+    if (next) this.select(next);
+    return true;
+  },
+
+  // ---- Mouse and touch ----
+
+  listen() {
+    const stage = this.el;
+    const at = e => { const box = stage.getBoundingClientRect(); return { x: e.clientX - box.left, y: e.clientY - box.top }; };
+    const itemOf = t => { const card = t.closest('.card'); return card && this.items.get(card.dataset.key); };
+    let lastScroll = 0;
+    stage.addEventListener('wheel', e => {
+      const open = this.opened && itemOf(e.target) === this.opened ? this.opened : null;
+      // A panel scrolls at its full size only: on the way out the wheel keeps zooming
+      if (open && !e.ctrlKey && this.aim.z > this.viewOf(open).z * 0.97) {
+        const body = open.inner;
+        const room = e.deltaY > 0 ? body.scrollHeight - body.clientHeight - body.scrollTop > 1 : body.scrollTop > 1;
+        const box = e.target.closest('textarea');
+        if (room || (box && box.scrollHeight > box.clientHeight + 1)) { lastScroll = e.timeStamp; return; }
+        // Neither the end of a text nor a half-written answer may close the card by accident
+        const draft = drafts.get(open.key);
+        if (e.timeStamp - lastScroll < 350 || draft.production || draft.thinking) { lastScroll = e.timeStamp; e.preventDefault(); return; }
+      }
+      e.preventDefault();
+      const delta = clamp(e.deltaY * (e.deltaMode === 1 ? 18 : 1), -160, 160);
+      this.zoomBy(Math.exp(-delta * (e.ctrlKey ? 0.01 : 0.0022)), at(e));
+    }, { passive: false });
+
+    const fingers = new Map();
+    let dragged = false;
+    let start = { x: 0, y: 0 };
+    stage.addEventListener('pointerdown', e => {
+      if (e.button || e.target.closest('.zoom') || (this.opened && itemOf(e.target) === this.opened)) return;
+      if (!fingers.size) dragged = false;
+      start = at(e);
+      fingers.set(e.pointerId, start);
+    });
+    stage.addEventListener('pointermove', e => {
+      const p = at(e);
+      if (e.pointerType === 'mouse') { Object.assign(this.lens, p, { on: true }); if (!this.opened) this.wake(); }
+      const before = fingers.get(e.pointerId);
+      if (!before) {
+        if (e.pointerType === 'mouse' && !this.focus) {
+          const item = this.level === 'world' ? null : itemOf(e.target);
+          this.pointed = true;
+          if (item !== this.hover) { this.hover = item; this.wake(); }
+        }
+        return;
+      }
+      if (!dragged && Math.hypot(p.x - start.x, p.y - start.y) < 6) return;
+      if (!dragged) { dragged = true; stage.setPointerCapture(e.pointerId); stage.classList.add('dragging'); }
+      const other = [...fingers].filter(f => f[0] !== e.pointerId).map(f => f[1])[0];
+      fingers.set(e.pointerId, p);
+      if (other) {
+        const ratio = Math.hypot(p.x - other.x, p.y - other.y) / Math.max(1, Math.hypot(before.x - other.x, before.y - other.y));
+        this.zoomBy(ratio, { x: (p.x + other.x) / 2, y: (p.y + other.y) / 2 });
+      } else if (!this.opened) {
+        this.then = null;
+        this.aim.x += p.x - before.x;
+        this.aim.y += p.y - before.y;
+        this.keepInside();
+        if (this.focus) {
+          const near = this.nearest({ x: this.stage.w / 2, y: this.stage.h / 2 });
+          if (near.nd.status !== 'locked') { this.focus = near; this.studyCard(near); }
+        }
+        this.wake();
+      }
+    });
+    ['pointerup', 'pointercancel'].forEach(name => stage.addEventListener(name, e => {
+      fingers.delete(e.pointerId);
+      if (!fingers.size) stage.classList.remove('dragging');
+    }));
+    stage.addEventListener('pointerleave', () => { this.lens.on = false; this.wake(); if (!fingers.size && this.hover) { this.hover = null; this.wake(); } });
+    stage.addEventListener('click', e => {
+      if (dragged && e.detail) { dragged = false; e.preventDefault(); e.stopPropagation(); return; }
+      if (e.target.closest('.zoom, .shut, .nothing, .blank code')) return;
+      const item = itemOf(e.target);
+      if (item && item === this.opened) return;
+      const ground = e.target.closest('[data-region]');
+      if (this.level === 'world') {
+        const region = item ? item.region : ground && this.regions.get(ground.dataset.region);
+        if (!region) return;
+        this.look(this.topicView(region));
+        if (e.detail === 0) this.land = region.items.find(i => i.nd.status !== 'locked') || null;
+        return;
+      }
+      if (!item) { if (this.opened || this.aim.z > 1.05) this.out(); return; }
+      if (item.nd.status === 'locked') {
+        toast(`${STATUS.locked}. ${item.when}.`);
+        return;
+      }
+      const touch = e.pointerType === 'touch';
+      this.open(item, owes(item.nd) && !touch);
+      item.title.focus({ preventScroll: true });
+    }, true);
+    window.addEventListener('keydown', e => {
+      if (this.onKey(e)) { e.preventDefault(); e.stopImmediatePropagation(); }
+    }, true);
+    $('zoomIn').onclick = () => this.zoomBy(1.45);
+    $('zoomOut').onclick = () => this.zoomBy(1 / 1.45);
+    $('goDue').onclick = () => this.next('due');
+    $('goReady').onclick = () => this.next('ready');
+    new ResizeObserver(() => this.measure()).observe(stage);
+  },
+
+  // Answers are graded while the learner goes on. Look for changes while this page is visible.
+  async watch() {
+    if (document.hidden || this.asking) return;
+    this.asking = true;
+    try {
+      const { rev } = await api('/api/rev');
+      if (this.lost) { this.lost = false; toast('Connected again.'); }
+      if (rev !== this.rev) await this.load();
+    } catch (err) {
+      if (!this.lost) toast(`The Study Dock server does not answer. Start it again with: ${this.world.grader ? 'dock.py' : 'mnemosyne.py ui'}`, 60000);
+      this.lost = true;
+    }
+    this.asking = false;
+  },
+};
+
+// ---- Dictation ----
+
+let recognition = null;
+function toggleDictation(button, target) {
+  if (recognition) { recognition.stop(); return; }
+  const Speech = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!Speech) { toast('This browser has no dictation. Please type instead.'); return; }
+  const r = recognition = new Speech();
+  r.continuous = true;
+  r.onresult = e => {
+    for (let i = e.resultIndex; i < e.results.length; i++) {
+      if (e.results[i].isFinal) target.value += (target.value ? ' ' : '') + e.results[i][0].transcript.trim();
+    }
+    target.dispatchEvent(new Event('input'));
+  };
+  r.onerror = e => { if (e.error !== 'aborted' && e.error !== 'no-speech') toast(`Dictation stopped: ${e.error}`); };
+  r.onend = () => { recognition = null; button.classList.remove('on'); button.textContent = 'Dictate'; };
+  r.start();
+  button.classList.add('on');
+  button.textContent = 'Stop dictation';
+}
+
+// ---- Menu and dialogs ----
+
+function openFind() {
+  $('findText').value = '';
+  showFound();
+  $('findBox').showModal();
+}
+let picked = 0;
+function showFound() {
+  const words = $('findText').value.trim().toLowerCase().split(' ').filter(Boolean);
+  const hit = text => words.every(w => text.toLowerCase().includes(w));
+  const list = [];
+  dock.regions.forEach(r => { if (hit(r.topic.title)) list.push([r.topic.title, 'Topic', () => dock.look(dock.topicView(r))]); });
+  dock.items.forEach(i => { if (i.nd.title && words.length && hit(i.nd.title)) list.push([i.nd.title, STATUS[stateOf(i.nd)], () => dock.open(i, owes(i.nd))]); });
+  picked = 0;
+  $('found').replaceChildren(...list.slice(0, 8).map(([name, kind, go], k) => {
+    const row = make('li');
+    const b = make('button', k ? '' : 'on');
+    b.append(make('span', '', name), make('small', '', kind));
+    b.onclick = () => { $('findBox').close(); document.activeElement.blur(); go(); };
+    row.appendChild(b);
+    return row;
+  }));
+  if (!list.length) $('found').replaceChildren(make('li', '', 'Nothing you have reached has that name.'));
+}
+$('findText').oninput = showFound;
+$('findText').onkeydown = e => {
+  const rows = [...$('found').querySelectorAll('button')];
+  if (e.key === 'Enter') { e.preventDefault(); if (rows[picked]) rows[picked].click(); }
+  const by = { ArrowDown: 1, ArrowUp: -1 }[e.key];
+  if (!by || !rows.length) return;
+  e.preventDefault();
+  picked = (picked + by + rows.length) % rows.length;
+  rows.forEach((b, i) => b.classList.toggle('on', i === picked));
+};
+
+function openTopicBox() {
+  $('topicForm').reset();
+  $('topicOops').textContent = '';
+  $('topicBox').showModal();
+}
+$('topicForm').onsubmit = async e => {
+  e.preventDefault();
+  try {
+    const { topic } = await api('/api/topic/create', { title: $('topicTitle').value.trim(), domain: $('topicDomain').value.trim() || 'General', goal: $('topicGoal').value.trim() });
+    $('topicBox').close();
+    await dock.load();
+    dock.look(dock.topicView(dock.regions.get(topic.slug)));
+  } catch (err) { $('topicOops').textContent = `The topic was not created: ${err.message}`; }
+};
+document.querySelectorAll('[data-close]').forEach(b => { b.onclick = () => b.closest('dialog').close(); });
+document.querySelectorAll('dialog').forEach(d => { d.onclick = e => { if (e.target === d) d.close(); }; });
+
+const actions = {
+  find: openFind,
+  topic: openTopicBox,
+  keys: () => $('keysBox').showModal(),
+  async canvas() {
+    const region = dock.level === 'world' ? null : dock.region();
+    const { canvas_path: path } = await api('/api/canvas', { topic: region && region.slug });
+    toast(`Canvas created: ${path}`, 9000);
+  },
+  async sync() {
+    toast('Syncing notes…', 60000);
+    const region = dock.level === 'world' ? null : dock.region();
+    const done = await api('/api/sync', { topic: region && region.slug });
+    toast(`Notes synced: ${plural(done.compiled_notes_count || 0, 'note', 'notes')} written.`);
+    await dock.load();
+  },
+};
+$('menu').onclick = async e => {
+  const button = e.target.closest('[data-do]');
+  if (!button) return;
+  $('menu').hidePopover();
+  try { await actions[button.dataset.do](); } catch (err) { toast(`That did not work: ${err.message}`, 9000); }
+};
+
+$('legend').append(...['known', 'due', 'ready', 'locked'].map(look => {
+  const row = make('span');
+  const sign = glyph(look);
+  sign.style.color = { due: 'var(--due)', ready: 'var(--accent)' }[look] || '';
+  row.append(sign, STATUS[look]);
+  if (look === 'known') row.appendChild(Object.assign(bars(0.8), { style: 'display: flex' }));
+  return row;
+}));
+// Titles are measured again when the fonts have arrived
+document.fonts.ready.then(() => { dock.items.forEach(i => { i.lines = null; }); if (dock.started) dock.wake(); });
+
+dock.listen();
+dock.load().catch(err => {
+  const box = make('div', 'nothing');
+  box.append(make('h1', '', 'Your graph could not be loaded'), make('p', '', err.message));
+  dock.el.appendChild(box);
+});
+setInterval(() => dock.watch(), 4000);
+setInterval(() => { if (dock.world.grading) dock.watch(); }, 700);
+document.addEventListener('visibilitychange', () => dock.watch());
+</script>
+</body>
+</html>"""
+
+
+def lesson_request(node: Dict[str, Any], body: Dict[str, Any], last: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """What the teacher gets for one attempt of the learner in a lesson."""
+    lesson = {k: v for k, v in (node.get("lesson") or {}).items() if k != "drawing"}
+    request: Dict[str, Any] = {
+        "step": str(body.get("step") or "guess"),
+        "attempt": max(1, int(as_finite_float(body.get("attempt"), 1.0) or 1)),
+        "learner": str(body.get("text") or "")[:PRODUCTION_MAX_CHARS],
+        "title": node.get("title"),
+        "lesson": lesson or {"idea": node.get("unconditional_truth") or node.get("claim"), "why": node.get("motivated_discovery")},
+    }
+    if request["step"] == "missed" and last:
+        request["learner"] = last.get("production") or ""
+        request["grade"] = {k: last.get(k) for k in ("probe", "rationale", "criteria_met")}
+        place = Progress.find_transfer(node, last.get("probe"))
+        request["grade"]["criteria"] = Progress.transfer_questions(node)[place]["rubric"] if place is not None else node.get("rubric")
+    return request
+
+
+def dock_rev(store: "StateStore", grader: Optional[Any] = None) -> str:
+    """Cheap fingerprint of the learning state, so that an open Study Dock notices graded answers."""
+    parts = [current_date().isoformat(), str(grader.tick if grader else None)]
+    topics_dir = store.state_path("topics")
+    files = sorted(topics_dir.glob("*.json")) if topics_dir.is_dir() else []
+    for p in files + [store.state_path("stash.jsonl")]:
+        try:
+            st = p.stat()
+            parts.append(f"{p.name}:{st.st_mtime_ns}:{st.st_size}")
+        except OSError:
+            continue
+    return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:16]
+
+
+def build_dock_world(store: "StateStore", grader: Optional[Any] = None) -> Dict[str, Any]:
+    """
+    Everything the Study Dock canvas draws: all topics with their nodes, and the study queue.
+    The graph is revealed by progress, and this function decides what the page may know:
+      - a node whose prerequisites are not met has no title, probe or claim, only its place;
+      - the claim answers the probe, so it is left out while the learner still owes an answer.
+    """
+    rev = dock_rev(store, grader)
+    today = current_date()
+    vault_name = store.gate.vault_root.name
+    stashed = {(r.get("topic"), r.get("node")): r for r in store.read_jsonl("stash.jsonl")}
+    topics: List[Dict[str, Any]] = []
+    due_queue: List[Dict[str, Any]] = []
+    new_queue: List[Dict[str, Any]] = []
+
+    for slug in store.list_topic_slugs():
+        try:
+            topic = store.load_topic(slug)
+            todo = cmd_next(store, argparse.Namespace(topic=slug, frontier_of=None, due=False, interleave=False))
+        except Exception as exc:
+            topics.append({"slug": slug, "title": slug, "domain": "", "nodes": [], "error": str(exc)})
+            continue
+        asked = {q["node"]: q for q in todo["due"] + todo["unlocked_new"]}
+        due_ids = {q["node"] for q in todo["due"]}
+        due_queue.extend(q for q in todo["due"] if (slug, q["node"]) not in stashed)
+        new_queue.extend(q for q in todo["unlocked_new"] if (slug, q["node"]) not in stashed)
+
+        last_receipt = {r.get("node"): r for r in store.read_jsonl("receipts", f"{slug}.jsonl")}
+        nodes = []
+        for nd in topic.get("nodes", []):
+            if nd.get("archived"):
+                continue
+            nid = nd["id"]
+            fsrs = FSRSState.from_dict(nd.get("fsrs"))
+            credited = DAGEngine.is_node_credited(nd)
+            waiting = stashed.get((slug, nid))
+            if nid in due_ids:
+                status = "due"
+            elif credited:
+                status = "known" if nd.get("state") in ("review", "mastered") and fsrs.reps > 0 else "learning"
+            elif nid in asked:
+                status = "ready"
+            else:
+                status = "locked"
+            edges = nd.get("edges") or {}
+            view: Dict[str, Any] = {
+                "id": nid,
+                "status": status,
+                "waiting": waiting is not None,
+                "passed": DAGEngine.is_node_passed(nd),
+                "requires": edges.get("requires", []),
+                "contrasts": edges.get("contrasts_with", []),
+            }
+            if status != "locked" or waiting is not None:
+                memory = None
+                if fsrs.s and fsrs.last:
+                    try:
+                        days = (today - date.fromisoformat(str(fsrs.last)[:10])).days
+                        memory = round(FSRSEngine.retrievability(days, fsrs.s), 3)
+                    except ValueError:
+                        memory = None
+                ask = asked.get(nid, {})
+                view.update({
+                    "title": nd.get("title") or nid,
+                    "probe": ask.get("probe") or nd.get("probe") or "Explain this concept in your own words.",
+                    "action": ask.get("action"),
+                    "due": fsrs.due,
+                    "reps": fsrs.reps,
+                    "memory": memory,
+                })
+                view["level"] = Progress.level_of(nd, view["probe"])
+                view["levels"] = Progress.levels(nd)
+                track = nd.get("transfer") or {}
+                if track.get("asked"):
+                    view["harder"] = {k: track.get(k) for k in ("asked", "passed")}
+                note = (nd.get("obsidian") or {}).get("note_path")
+                if note:
+                    view["note"] = (
+                        f"obsidian://open?vault={urllib.parse.quote(vault_name, safe='')}"
+                        f"&file={urllib.parse.quote(str(note), safe='')}"
+                    )
+                if waiting is not None or (credited and fsrs.reps > 0 and status != "due"):
+                    view["claim"] = nd.get("unconditional_truth") or nd.get("claim")
+                    view["discovery"] = nd.get("motivated_discovery")
+                    view["taught"] = bool(nd.get("lesson"))
+                    words = str(nd.get("last_production") or "")
+                    view["words"] = None if words.startswith("Credited via") else words
+                    receipt = last_receipt.get(nid)
+                    if waiting is None and receipt and receipt.get("source") == "blind-assessor":
+                        view["graded"] = {
+                            "score": receipt.get("score"),
+                            "why": receipt.get("rationale"),
+                            "probe": receipt.get("probe"),
+                            "words": receipt.get("production"),
+                            "harder": receipt.get("kind") == "transfer",
+                            "level": Progress.level_of(nd, receipt.get("probe")),
+                        }
+                if waiting is not None:
+                    view["probe"] = waiting.get("probe") or view["probe"]
+                    view["level"] = Progress.level_of(nd, view["probe"])
+                    view["words"] = waiting.get("production")
+                    if grader:
+                        view["grading"] = grader.is_grading(waiting.get("sid"))
+                        view["failed"] = grader.failed.get(waiting.get("sid"))
+            nodes.append(view)
+        topics.append({
+            "slug": slug,
+            "title": topic.get("title") or slug,
+            "domain": topic.get("domain") or "",
+            "nodes": nodes,
+        })
+
+    due_queue.sort(key=lambda q: (q["due"], q["stability"] or 0.0, q["topic"], q["node"]))
+    return {
+        "ok": True,
+        "rev": rev,
+        "topics": topics,
+        "queue": [
+            {"topic": q["topic"], "node": q["node"], "kind": kind}
+            for kind, items in (("due", due_queue), ("ready", new_queue))
+            for q in items
+        ],
+        "waiting": len(stashed),
+        "grader": grader is not None,
+        "grading": sum(1 for t in topics for n in t["nodes"] if n.get("grading")),
+    }
+
+
 class MnemosyneStudyDockHandler(http.server.BaseHTTPRequestHandler):
     """
     RFC-002: Air-gapped Loopback HTTP Study Dock Companion.
-    Serves interactive KaTeX math rendering, Question & Thinking dock,
-    confidence rail, Web Speech API dictation, horizontal curriculum step rail,
+    Serves the zoomable study canvas at `/`, and the earlier dock at `/classic`:
+    Question & Thinking dock, confidence rail, Web Speech API dictation, step rail,
     and interactive DAG minimap.
     """
     store: Optional["StateStore"] = None
+    # Set by scripts/dock.py. The engine itself starts no other programs, so without it answers wait for /review.
+    grader: Optional[Any] = None
 
     def log_message(self, format: str, *args: Any) -> None:
         # Suppress noisy standard HTTP access logging to keep terminal clean
         pass
 
-    def _send(self, raw: bytes, content_type: str, status: int) -> None:
+    def _send_json(self, data: Any, status: int = 200) -> None:
+        raw = json.dumps(data, indent=2, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
-        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(raw)))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("X-Frame-Options", "DENY")
-        self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
-        self.send_header("Referrer-Policy", "no-referrer")
         self.end_headers()
         self.wfile.write(raw)
 
-    def _send_json(self, data: Any, status: int = 200) -> None:
-        raw = json.dumps(data, indent=2, ensure_ascii=False).encode("utf-8")
-        self._send(raw, "application/json; charset=utf-8", status)
+    def _send_font(self, name: str) -> None:
+        """The dock's own fonts. Without them the page falls back to the system fonts."""
+        font = DOCK_FONTS_DIR / name
+        if not re.fullmatch(r"[a-z0-9-]+\.woff2", name) or not font.is_file():
+            self.send_error(404)
+            return
+        data = font.read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", "font/woff2")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "max-age=86400")
+        self.end_headers()
+        self.wfile.write(data)
 
     def _send_html(self, html_str: str, status: int = 200) -> None:
-        self._send(html_str.encode("utf-8"), "text/html; charset=utf-8", status)
+        raw = html_str.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("X-Frame-Options", "DENY")
+        self.end_headers()
+        self.wfile.write(raw)
 
-    def _is_own_page(self, *, api: bool) -> bool:
+    def _is_foreign(self, api: bool) -> bool:
         """
-        The dock answers only its own page. The Host check stops a foreign domain that was pointed
-        at this machine; the Origin and Sec-Fetch-Site checks stop other sites open in the browser.
+        True when a request does not come from the dock itself. Any website open in the browser can
+        send requests to a loopback port, so being on 127.0.0.1 alone does not protect the learner.
         """
-        port = self.server.server_address[1]
-        hosts = {f"{name}:{port}" for name in ("127.0.0.1", "localhost", "[::1]")}
-        if (self.headers.get("Host") or "").strip().lower() not in hosts:
-            return False
-        if not api:
+        host = self.headers.get("Host") or ""
+        try:
+            name = urllib.parse.urlsplit(f"//{host}").hostname
+        except ValueError:
             return True
-        origin = self.headers.get("Origin")
-        if origin is not None and origin.strip().lower() not in {f"http://{h}" for h in hosts}:
+        # A website can point its own domain at 127.0.0.1 (DNS rebinding)
+        if name not in ("127.0.0.1", "localhost", "::1"):
+            return True
+        if not api:
             return False
-        return (self.headers.get("Sec-Fetch-Site") or "same-origin").strip().lower() in ("same-origin", "none")
-
-    def _pending_nodes(self) -> Set[Tuple[Any, Any]]:
-        return {(row.get("topic"), row.get("node")) for row in self.store.read_jsonl("stash.jsonl")}
-
-    def _dock_node(
-        self,
-        topic: Dict[str, Any],
-        nd: Dict[str, Any],
-        by_id: Dict[str, Dict[str, Any]],
-        pending: Set[Tuple[Any, Any]],
-    ) -> Dict[str, Any]:
-        """
-        The browser's view of a node. The answer (truth, discovery, claim, rubric, note link) is
-        included only while the node is graded, not due again and has no sealed answer waiting.
-        """
-        slug = topic["slug"]
-        fsrs = FSRSState.from_dict(nd.get("fsrs"))
-        due = DAGEngine.due_date(nd)
-        is_due = bool(due and due <= current_date().isoformat())
-        provisional = DAGEngine.is_node_provisional(nd)
-        attempted = DAGEngine.is_node_attempted(nd)
-        action, probe = "inspect", nd.get("probe")
-        if is_due:
-            status = "due"
-            action, probe = _due_prompt(nd)
-        elif DAGEngine.is_node_learned(nd):
-            status = "learned"
-        elif attempted:
-            status = "learning"
-        elif provisional:
-            status = "provisional"
-        elif DAGEngine.are_prerequisites_met(nd, by_id):
-            status, action = "ready", "encode"
-        else:
-            status = "locked"
-        is_pending = (slug, nd["id"]) in pending
-        view: Dict[str, Any] = {
-            "id": nd["id"],
-            "title": nd.get("title"),
-            "kind": nd.get("kind", "concept"),
-            "order": nd.get("order"),
-            "probe": probe,
-            "action": action,
-            "status": status,
-            "is_due": is_due,
-            "is_pending": is_pending,
-            "stability": fsrs.s,
-            "due": due,
-            "reps": fsrs.reps,
-            "topic_slug": slug,
-            "topic_title": topic.get("title") or slug,
-            "answer_open": bool(fsrs.reps > 0 and not is_due and not is_pending),
-        }
-        if view["answer_open"]:
-            view["answer"] = {
-                "unconditional_truth": nd.get("unconditional_truth") or nd.get("claim"),
-                "motivated_discovery": nd.get("motivated_discovery"),
-                "rubric": nd.get("rubric") or [],
-            }
-            note_path = (nd.get("obsidian") or {}).get("note_path")
-            if note_path:
-                view["note_url"] = "obsidian://open?" + urllib.parse.urlencode(
-                    {"vault": self.store.gate.vault_root.name, "file": note_path},
-                    quote_via=urllib.parse.quote,
-                )
-        return view
-
-    def _dock_nodes(self, topic: Dict[str, Any], pending: Set[Tuple[Any, Any]]) -> List[Dict[str, Any]]:
-        nodes = [n for n in topic.get("nodes", []) if not n.get("archived")]
-        by_id = {n["id"]: n for n in nodes}
-        return [self._dock_node(topic, n, by_id, pending) for n in nodes]
+        origin = self.headers.get("Origin")
+        if origin is not None and origin.lower() != f"http://{host}".lower():
+            return True
+        # Browsers say where a request comes from; command line tools send nothing
+        return self.headers.get("Sec-Fetch-Site", "same-origin") not in ("same-origin", "none")
 
     def do_GET(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         query = urllib.parse.parse_qs(parsed.query)
 
-        if not self._is_own_page(api=path.startswith("/api/")):
-            self._send_json({"error": "Refused: the Study Dock only answers its own page."}, 403)
+        if self._is_foreign(api=path.startswith("/api/")):
+            self._send_json({"error": "Only the Study Dock page may use this address"}, 403)
             return
 
         if path in ("/", "/index.html"):
-            html_page = _generate_study_dock_html()
-            self._send_html(html_page)
+            self._send_html(_generate_dock_canvas_html())
+            return
+        if path == "/classic":
+            self._send_html(_generate_study_dock_html())
             return
 
         if not self.store:
             self._send_json({"error": "Store not bound"}, 500)
             return
 
+        if path.startswith("/fonts/"):
+            self._send_font(path[len("/fonts/"):])
+            return
+        if path == "/api/tutor":
+            asked = str((urllib.parse.parse_qs(parsed.query).get("id") or [""])[0])
+            if not self.grader or not asked.isdigit():
+                self._send_json({"error": "No teacher here"}, 409)
+                return
+            self._send_json({"ok": True, **self.grader.teacher.reply(int(asked))})
+            return
+        if path == "/api/rev":
+            self._send_json({"ok": True, "rev": dock_rev(self.store, self.grader)})
+            return
+
         with self.store.lock():
             self.store.ensure_initialized()
-            pending = self._pending_nodes()
+            today_str = current_date().isoformat()
+
+            if path == "/api/world":
+                self._send_json(build_dock_world(self.store, self.grader))
+                return
 
             if path == "/api/status":
                 status = cmd_status(self.store, argparse.Namespace())
@@ -8101,15 +10682,29 @@ class MnemosyneStudyDockHandler(http.server.BaseHTTPRequestHandler):
                 for s in self.store.list_topic_slugs():
                     try:
                         t = self.store.load_topic(s)
-                        statuses = [n["status"] for n in self._dock_nodes(t, pending)]
+                        nodes = [n for n in t.get("nodes", []) if not n.get("archived")]
+                        node_map = {n["id"]: n for n in nodes}
+                        due_count = 0
+                        mastered_count = 0
+                        unlocked_new_count = 0
+                        for n in nodes:
+                            fsrs = FSRSState.from_dict(n.get("fsrs"))
+                            credited = DAGEngine.is_node_credited(n)
+                            if credited and fsrs.due and fsrs.due <= today_str:
+                                due_count += 1
+                            if credited and n.get("state") == "review" and fsrs.reps > 0:
+                                mastered_count += 1
+                            elif not credited and DAGEngine.are_prerequisites_met(n, node_map):
+                                unlocked_new_count += 1
+
                         topics_list.append({
                             "slug": s,
                             "title": t.get("title") or s,
                             "domain": t.get("domain", "General"),
-                            "nodes_count": len(statuses),
-                            "due_count": statuses.count("due"),
-                            "mastered_count": statuses.count("learned"),
-                            "unlocked_new_count": statuses.count("ready"),
+                            "nodes_count": len(nodes),
+                            "due_count": due_count,
+                            "mastered_count": mastered_count,
+                            "unlocked_new_count": unlocked_new_count,
                         })
                     except Exception:
                         continue
@@ -8124,9 +10719,27 @@ class MnemosyneStudyDockHandler(http.server.BaseHTTPRequestHandler):
                 slug = slugs[0]
                 try:
                     t = self.store.load_topic(slug)
-                    view = {k: t.get(k) for k in ("slug", "title", "domain", "goal")}
-                    view["nodes"] = self._dock_nodes(t, pending)
-                    self._send_json({"ok": True, "topic": view})
+                    nodes = [n for n in t.get("nodes", []) if not n.get("archived")]
+                    node_map = {n["id"]: n for n in nodes}
+                    enriched_nodes = []
+                    for n in nodes:
+                        nd = dict(n)
+                        fsrs = FSRSState.from_dict(nd.get("fsrs"))
+                        credited = DAGEngine.is_node_credited(nd)
+                        is_due = bool(credited and fsrs.due and fsrs.due <= today_str)
+                        is_unlocked = bool(not credited and DAGEngine.are_prerequisites_met(nd, node_map))
+                        is_mastered = bool(credited and nd.get("state") == "review" and fsrs.reps > 0)
+                        nd["is_due"] = is_due
+                        nd["is_unlocked"] = is_unlocked
+                        nd["is_mastered"] = is_mastered
+                        nd["stability"] = fsrs.s
+                        nd["due"] = fsrs.due
+                        nd["reps"] = fsrs.reps
+                        enriched_nodes.append(nd)
+
+                    t_copy = dict(t)
+                    t_copy["nodes"] = enriched_nodes
+                    self._send_json({"ok": True, "topic": t_copy})
                 except Exception as exc:
                     self._send_json({"error": str(exc)}, 404)
                 return
@@ -8141,7 +10754,25 @@ class MnemosyneStudyDockHandler(http.server.BaseHTTPRequestHandler):
                 n_id = node_ids[0]
                 try:
                     t = self.store.load_topic(t_slug)
-                    found = next((n for n in self._dock_nodes(t, pending) if n["id"] == n_id), None)
+                    nodes = [n for n in t.get("nodes", []) if not n.get("archived")]
+                    node_map = {n["id"]: n for n in nodes}
+                    found = None
+                    for n in nodes:
+                        if n.get("id") == n_id:
+                            nd = dict(n)
+                            fsrs = FSRSState.from_dict(nd.get("fsrs"))
+                            credited = DAGEngine.is_node_credited(nd)
+                            nd["is_due"] = bool(credited and fsrs.due and fsrs.due <= today_str)
+                            nd["is_unlocked"] = bool(not credited and DAGEngine.are_prerequisites_met(nd, node_map))
+                            nd["is_mastered"] = bool(credited and nd.get("state") == "review" and fsrs.reps > 0)
+                            nd["stability"] = fsrs.s
+                            nd["due"] = fsrs.due
+                            nd["reps"] = fsrs.reps
+                            nd["topic_slug"] = t_slug
+                            nd["topic_title"] = t.get("title") or t_slug
+                            nd["action"] = "review" if nd["is_due"] else ("encode" if nd["is_unlocked"] else "inspect")
+                            found = nd
+                            break
                     if found:
                         self._send_json({"ok": True, "node": found})
                     else:
@@ -8157,34 +10788,57 @@ class MnemosyneStudyDockHandler(http.server.BaseHTTPRequestHandler):
                 due_only = (mode == "practice")
                 try:
                     res = cmd_next(self.store, argparse.Namespace(topic=slug, frontier_of=None, due=due_only, interleave=False))
-                    due_items = res.get("due", [])
-                    new_items = res.get("unlocked_new", [])
-                    queue = new_items + due_items if mode == "learn" else due_items + new_items
-                    # A node with a sealed answer waits for its grade, so move on to the next one
-                    item = next((q for q in queue if (q["topic"], q["node"]) not in pending), None)
-                    view = None
-                    if item:
-                        t_obj = self.store.load_topic(item["topic"])
-                        view = next(n for n in self._dock_nodes(t_obj, pending) if n["id"] == item["node"])
+                    next_item = res.get("next")
+
+                    if mode == "learn" and res.get("unlocked_new"):
+                        next_item = res["unlocked_new"][0]
+
+                    enriched_node = None
+                    if next_item:
+                        t_slug = next_item.get("topic") or slug
+                        n_id = next_item.get("node") or next_item.get("id")
+                        if t_slug and n_id and self.store.state_path("topics", f"{t_slug}.json").exists():
+                            t_obj = self.store.load_topic(t_slug)
+                            nodes = [n for n in t_obj.get("nodes", []) if not n.get("archived")]
+                            node_map = {n["id"]: n for n in nodes}
+                            for nd in nodes:
+                                if nd.get("id") == n_id:
+                                    enriched_node = dict(nd)
+                                    fsrs = FSRSState.from_dict(nd.get("fsrs"))
+                                    credited = DAGEngine.is_node_credited(nd)
+                                    enriched_node["is_due"] = bool(credited and fsrs.due and fsrs.due <= today_str)
+                                    enriched_node["is_unlocked"] = bool(not credited and DAGEngine.are_prerequisites_met(nd, node_map))
+                                    enriched_node["is_mastered"] = bool(credited and nd.get("state") == "review" and fsrs.reps > 0)
+                                    enriched_node["stability"] = fsrs.s
+                                    enriched_node["due"] = fsrs.due
+                                    enriched_node["reps"] = fsrs.reps
+                                    enriched_node["topic_slug"] = t_slug
+                                    enriched_node["topic_title"] = t_obj.get("title") or t_slug
+                                    enriched_node["action"] = next_item.get("action", "encode")
+                                    if next_item.get("probe"):
+                                        enriched_node["probe"] = next_item["probe"]
+                                    break
+                        if not enriched_node:
+                            enriched_node = next_item
+                            enriched_node["id"] = enriched_node.get("node") or enriched_node.get("id")
 
                     self._send_json({
                         "ok": True,
-                        "node": view,
-                        "action": view["action"] if view else None,
-                        "due_count": len(due_items),
-                        "unlocked_new_count": len(new_items),
-                        "pending_count": sum(1 for (t_slug, _n) in pending if not slug or t_slug == slug),
+                        "next": enriched_node,
+                        "node": enriched_node,
+                        "action": enriched_node.get("action") if enriched_node else None,
+                        "due_count": res.get("due_count", 0),
+                        "due": res.get("due", []),
+                        "unlocked_new_count": res.get("unlocked_new_count", 0),
+                        "unlocked_new": res.get("unlocked_new", []),
                     })
                 except Exception as exc:
                     self._send_json({"error": str(exc)}, 500)
                 return
 
             if path == "/api/stash":
-                shown = ("sid", "topic", "node", "event_kind", "confidence", "captured_at")
-                self._send_json({
-                    "ok": True,
-                    "stashes": [{k: row.get(k) for k in shown} for row in self.store.read_jsonl("stash.jsonl")],
-                })
+                stashes = self.store.read_jsonl("stash.jsonl")
+                self._send_json({"ok": True, "stashes": stashes})
                 return
 
         self._send_json({"error": f"Not found: {path}"}, 404)
@@ -8192,13 +10846,6 @@ class MnemosyneStudyDockHandler(http.server.BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
-        if not self._is_own_page(api=True):
-            self._send_json({"error": "Refused: the Study Dock only answers its own page."}, 403)
-            return
-        # A cross-site form cannot send JSON, so insisting on it closes that route as well
-        if self.headers.get_content_type() != "application/json":
-            self._send_json({"error": "Content-Type must be application/json."}, 415)
-            return
         if not self.store:
             self._send_json({"error": "Store not bound"}, 500)
             return
@@ -8206,9 +10853,10 @@ class MnemosyneStudyDockHandler(http.server.BaseHTTPRequestHandler):
         try:
             content_len = int(self.headers.get("Content-Length", 0))
             body_bytes = self.rfile.read(content_len) if content_len > 0 else b"{}"
+            if self._is_foreign(api=True):
+                self._send_json({"error": "Only the Study Dock page may use this address"}, 403)
+                return
             body = json.loads(body_bytes.decode("utf-8"))
-            if not isinstance(body, dict):
-                raise ValueError("expected a JSON object")
         except Exception as exc:
             self._send_json({"error": f"Invalid JSON payload: {exc}"}, 400)
             return
@@ -8217,44 +10865,57 @@ class MnemosyneStudyDockHandler(http.server.BaseHTTPRequestHandler):
             self.store.ensure_initialized()
             if path == "/api/stash":
                 try:
-                    topic = self.store.load_topic(VaultGate.validate_slug(body.get("topic"), "topic"))
-                    n_id = VaultGate.validate_slug(body.get("node"), "node")
-                    view = next((n for n in self._dock_nodes(topic, self._pending_nodes()) if n["id"] == n_id), None)
-                    if view is None:
-                        raise ValidationError(f"Unknown node {n_id!r}.")
-                    if view["is_pending"]:
-                        raise ValidationError("An answer for this node is already sealed and waiting to be graded.")
-                    if view["answer_open"]:
-                        raise ValidationError("The answer to this node is on screen. Answer it again when it is next due.")
-                    if body.get("confidence") not in (1, 2, 3, 4):
-                        raise ValidationError("Choose your confidence (1 to 4) before committing.")
-                    node_obj = next(n for n in topic["nodes"] if n["id"] == n_id)
-                    # Claim and rubric come from the ledger: the page is never sent them before grading
-                    rec = StashEngine.create_record(
-                        {
-                            "topic": topic["slug"],
-                            "node": n_id,
-                            "probe": view["probe"],
-                            "production": body.get("production"),
-                            "thinking": body.get("thinking"),
-                            "confidence": body["confidence"],
-                            "kind": {"verify": "pretest", "transfer": "transfer", "review": "review"}.get(
-                                view["action"], "encode"
-                            ),
-                        },
-                        node_lookup=node_obj,
-                    )
+                    t_slug = body.get("topic")
+                    n_id = body.get("node")
+                    node_obj = None
+                    if t_slug and self.store.state_path("topics", f"{t_slug}.json").exists():
+                        t_data = self.store.load_topic(t_slug)
+                        node_obj = next((n for n in t_data.get("nodes", []) if n.get("id") == n_id), None)
+                    rec = StashEngine.create_record(body, node_lookup=node_obj)
                     stash_rows = self.store.read_jsonl("stash.jsonl")
-                    stash_rows.append(rec.to_dict())
+                    rec_dict = rec.to_dict()
+                    stash_rows.append(rec_dict)
                     self.store.write_jsonl(stash_rows, "stash.jsonl")
+                    if self.grader:
+                        self.grader.ask([rec_dict["sid"]])
                     self._send_json({
                         "ok": True,
-                        "sid": rec.sid,
-                        "stash_sha256": rec.stash_sha256,
+                        "sid": rec_dict["sid"],
+                        "stash_sha256": rec_dict["stash_sha256"],
                         "pending": len(stash_rows),
+                        "record": rec_dict,
                     })
                 except Exception as exc:
                     self._send_json({"error": str(exc)}, 400)
+                return
+
+            if path == "/api/tutor":
+                if not self.grader:
+                    self._send_json({"error": "This dock has no teacher. Run /learn in Claude."}, 409)
+                    return
+                try:
+                    nodes = self.store.load_topic(str(body.get("topic"))).get("nodes", [])
+                    node = next(n for n in nodes if n.get("id") == body.get("node"))
+                except (StopIteration, MnemosyneError):
+                    self._send_json({"error": "Unknown idea"}, 404)
+                    return
+                last = next((
+                    r for r in reversed(self.store.read_jsonl("receipts", f"{body['topic']}.jsonl")) if r.get("node") == node["id"]
+                ), None)
+                number = self.grader.teacher.ask(lesson_request(node, body, last))
+                self._send_json({"ok": True, "id": number})
+                return
+
+            if path == "/api/grade":
+                if not self.grader:
+                    self._send_json({"error": "This dock has no grader. Run /review in Claude."}, 409)
+                    return
+                wanted = [
+                    r["sid"] for r in self.store.read_jsonl("stash.jsonl")
+                    if body.get("topic") in (None, r.get("topic")) and body.get("node") in (None, r.get("node"))
+                ]
+                self.grader.ask(wanted)
+                self._send_json({"ok": True, "asked": len(wanted)})
                 return
 
             if path == "/api/canvas":
@@ -8262,9 +10923,9 @@ class MnemosyneStudyDockHandler(http.server.BaseHTTPRequestHandler):
                 try:
                     if t_slug:
                         t_data = self.store.load_topic(t_slug)
-                        p = MDCompiler.compile_topic_canvas(self.store, t_data, dest_folder="04 - Permanent/Visualizations/Canvases")
+                        p = MDCompiler.compile_topic_canvas(self.store, t_data)
                     else:
-                        p = MDCompiler.compile_world_model_canvas(self.store, dest_folder="04 - Permanent/Visualizations/Canvases")
+                        p = MDCompiler.compile_world_model_canvas(self.store)
                     self._send_json({"ok": True, "canvas_path": str(p)})
                 except Exception as exc:
                     self._send_json({"error": str(exc)}, 500)
@@ -8279,7 +10940,7 @@ class MnemosyneStudyDockHandler(http.server.BaseHTTPRequestHandler):
                     self._send_json({"error": "Title is required"}, 400)
                     return
                 try:
-                    if self.store.exists("topics", f"{slug}.json"):
+                    if self.store.state_path("topics", f"{slug}.json").exists():
                         self._send_json({"error": f"Topic '{slug}' already exists"}, 409)
                         return
                     new_topic = {
@@ -8291,7 +10952,7 @@ class MnemosyneStudyDockHandler(http.server.BaseHTTPRequestHandler):
                         "created_at": current_date().isoformat(),
                     }
                     self.store.save_topic(new_topic)
-                    p = MDCompiler.compile_topic_canvas(self.store, new_topic, dest_folder="04 - Permanent/Visualizations/Canvases")
+                    p = MDCompiler.compile_topic_canvas(self.store, new_topic)
                     self._send_json({"ok": True, "topic": new_topic, "canvas_path": str(p)})
                 except Exception as exc:
                     self._send_json({"error": str(exc)}, 500)
@@ -8300,13 +10961,22 @@ class MnemosyneStudyDockHandler(http.server.BaseHTTPRequestHandler):
             if path == "/api/sync":
                 t_slug = body.get("topic")
                 try:
-                    report = cmd_sync(self.store, argparse.Namespace(topic=t_slug, dry_run=False, no_anki=True))
+                    report = cmd_synthesize(self.store, argparse.Namespace(topic=t_slug, all_nodes=False, dry_run=False, no_anki=True))
                     self._send_json(report)
                 except Exception as exc:
                     self._send_json({"error": str(exc)}, 500)
                 return
 
         self._send_json({"error": f"Not found: {path}"}, 404)
+
+
+class DockServer(http.server.HTTPServer):
+    """The dock answers one request at a time, and looks after its grader in between."""
+
+    def service_actions(self) -> None:
+        handler = MnemosyneStudyDockHandler
+        if handler.grader and handler.store:
+            handler.grader.step(handler.store)
 
 
 def cmd_ui(store: StateStore, args: argparse.Namespace) -> Dict[str, Any]:
@@ -8321,7 +10991,7 @@ def cmd_ui(store: StateStore, args: argparse.Namespace) -> Dict[str, Any]:
     VaultGate.validate_loopback_url(f"http://{host}:{port}/")
 
     MnemosyneStudyDockHandler.store = store
-    server = http.server.HTTPServer((host, port), MnemosyneStudyDockHandler)
+    server = DockServer((host, port), MnemosyneStudyDockHandler)
     url = f"http://{host}:{port}/"
 
     print(f"Mnemosyne Study Dock running at: {url}")
@@ -8334,7 +11004,7 @@ def cmd_ui(store: StateStore, args: argparse.Namespace) -> Dict[str, Any]:
             pass
 
     try:
-        server.serve_forever()
+        server.serve_forever(poll_interval=0.2)
     except KeyboardInterrupt:
         print("\nStopping Mnemosyne Study Dock.")
     finally:
@@ -8370,39 +11040,19 @@ def cmd_doctor(store: StateStore, args: argparse.Namespace) -> Dict[str, Any]:
                 issues.append(f"Topic {slug!r}: {exc.message}")
                 continue
 
-            receipts = store.read_jsonl("receipts", f"{slug}.jsonl")
-            receipts_sorted = sorted(
-                receipts,
-                key=lambda r: (str(r.get("captured_at") or r.get("ts") or ""), str(r.get("id") or "")),
-            )
-            replayed: Dict[Any, str] = {}
-            earned: Set[Any] = set()
-            for r in receipts_sorted:
-                if r.get("source") == "frontier-probe":
-                    continue
-                score = int(r.get("score") or RATING_TO_G.get(str(r.get("rating") or "good"), 3))
-                blind = r.get("source") not in SELF_RATED_SOURCES
-                replayed[r.get("node")] = DAGEngine.next_node_state(replayed.get(r.get("node")), score, blind=blind)
-                if blind and score >= 3:
-                    earned.add(r.get("node"))
-            unearned = [
-                nd for nd in topic.get("nodes", [])
-                if (DAGEngine.is_node_learned(nd) and replayed.get(nd["id"]) != "review")
-                or ((nd.get("obsidian") or {}).get("status") == "permanent" and nd["id"] not in earned)
-            ]
-            if unearned and not repair:
-                issues.append(
-                    f"Topic {slug!r}: marked learned without a blind score of 3 or more: "
-                    f"{[nd['id'] for nd in unearned]}. Run `doctor --repair`, then `synthesize`."
-                )
-
             if repair:
+                receipts = store.read_jsonl("receipts", f"{slug}.jsonl")
+                receipts_sorted = sorted(
+                    receipts,
+                    key=lambda r: (str(r.get("captured_at") or r.get("ts") or ""), str(r.get("id") or "")),
+                )
                 by_id = {nd["id"]: nd for nd in topic.get("nodes", [])}
                 for nd in topic.get("nodes", []):
                     nd["fsrs"] = FSRSState().to_dict()
                     nd["state"] = "new"
                     nd["last_sid"] = None
-                    nd.pop("implicit_credit", None)
+                    nd.pop("recall", None)
+                    nd.pop("transfer", None)
 
                 for r in receipts_sorted:
                     nid = r.get("node")
@@ -8411,45 +11061,22 @@ def cmd_doctor(store: StateStore, args: argparse.Namespace) -> Dict[str, Any]:
                     nd = by_id[nid]
                     g = int(r.get("score") or RATING_TO_G.get(str(r.get("rating") or "good"), 3))
                     dt = parse_iso_date(r.get("captured_at") or r.get("ts")) or current_date()
-                    source = r.get("source")
-                    if source == "frontier-probe":
-                        # Older versions minted score-3 receipts for probe passes: provisional credit only
-                        if not DAGEngine.is_node_attempted(nd):
-                            nd["provisional"] = {
-                                "via": nid,
-                                "on": dt.isoformat(),
-                                "due": (dt + timedelta(days=int(((r.get("fsrs_transition") or {}).get("interval_days")) or 1))).isoformat(),
-                            }
-                        continue
-                    new_fsrs, _, eff_g = FSRSEngine.apply_rating(
-                        nd.get("fsrs"),
+                    Progress.settle(
+                        nd,
                         g,
                         dt,
+                        kind=str(r.get("kind") or "review"),
+                        probe=r.get("probe"),
+                        captured_at=r.get("captured_at"),
+                        error_class=r.get("error_class"),
                         w=weights,
                         desired_retention=ret_req,
                         interval_multiplier=im,
                         relearning_enabled=relearn_on,
-                        is_threshold=bool(nd.get("threshold")),
-                        node_kind=nd.get("kind", "concept"),
-                        error_class=r.get("error_class"),
                     )
-                    nd["fsrs"] = new_fsrs.to_dict()
-                    blind = source not in SELF_RATED_SOURCES
-                    nd["state"] = DAGEngine.next_node_state(nd.get("state"), eff_g, blind=blind)
                     nd["last_sid"] = r.get("sid")
-                    nd["last_production"] = r.get("production")
-                    if blind:
-                        nd.pop("provisional", None)
-                        if eff_g >= 3:
-                            DAGEngine.propagate_prerequisite_credit(topic, nid, weight=PREREQ_PROPAGATION_WEIGHT)
-
-                for nd in unearned:
-                    obs = nd.get("obsidian") or {}
-                    if obs.get("status") == "permanent" and nd["id"] not in earned:
-                        # The next synthesize moves the note back to the fleeting folder, prose included
-                        obs["status"] = "fleeting"
-                        obs["demoted_from"] = obs.get("note_path")
-                        nd["obsidian"] = obs
+                    if r.get("kind") != "transfer":
+                        nd["last_production"] = r.get("production")
 
                 store.save_topic(topic)
                 repaired_topics.append(slug)
@@ -8482,7 +11109,7 @@ def cmd_edit_node(store: StateStore, args: argparse.Namespace) -> Dict[str, Any]
             raise ValidationError(f"Unknown node {node_id!r} in topic {topic_slug!r}.")
         updated_fields: List[str] = []
         for k, v in updates.items():
-            if k not in ("id", "fsrs", "state", "last_sid"):
+            if k not in ("id", "fsrs", "state", "last_sid", "recall", "transfer"):
                 node_obj[k] = v
                 updated_fields.append(k)
         validated = DAGEngine.validate_and_sort_dag(topic)
@@ -8561,7 +11188,7 @@ def cmd_decay(store: StateStore, args: argparse.Namespace) -> Dict[str, Any]:
     for slug in store.list_topic_slugs():
         t = store.load_topic(slug)
         for nd in t.get("nodes", []):
-            if nd.get("archived") or not DAGEngine.is_node_attempted(nd):
+            if nd.get("archived") or not DAGEngine.is_node_credited(nd):
                 continue
             fsrs = FSRSState.from_dict(nd.get("fsrs"))
             last_dt = parse_iso_date(fsrs.last) or current_date()
@@ -8580,7 +11207,7 @@ def cmd_decay(store: StateStore, args: argparse.Namespace) -> Dict[str, Any]:
 # COMPREHENSIVE SELFTEST SUITE (>= 350 DETERMINISTIC ASSERTIONS IN < 5s)
 # ==============================================================================
 
-def cmd_selftest(_store: StateStore, args: argparse.Namespace) -> Dict[str, Any]:
+def cmd_selftest(_store: StateStore, _args: argparse.Namespace) -> Dict[str, Any]:
     """
     NFR-08: Executes >= 350 deterministic assertions in < 5 seconds inside isolated
     TemporaryDirectory fixtures. NEVER creates or modifies files in the real Vault.
@@ -8629,7 +11256,7 @@ def cmd_selftest(_store: StateStore, args: argparse.Namespace) -> Dict[str, Any]
                 root_mod = alias.name.split(".")[0]
                 imported_modules.add(root_mod)
                 check(
-                    root_mod in ALLOWED_STDLIB_IMPORTS + LOCAL_MODULES,
+                    root_mod in ALLOWED_STDLIB_IMPORTS,
                     f"Import {root_mod!r} is in ALLOWED_STDLIB_IMPORTS",
                     "airgap",
                 )
@@ -8656,15 +11283,6 @@ def cmd_selftest(_store: StateStore, args: argparse.Namespace) -> Dict[str, Any]
                     "airgap",
                 )
 
-    # The database module may use sqlite3, and psycopg only at the moment PostgreSQL is opened
-    storage_tree = ast.parse((src_path.parent / "mnemosyne_storage.py").read_text(encoding="utf-8"))
-    for node in ast.walk(storage_tree):
-        if isinstance(node, (ast.Import, ast.ImportFrom)):
-            names = [node.module or ""] if isinstance(node, ast.ImportFrom) else [alias.name for alias in node.names]
-            allowed = ALLOWED_STDLIB_IMPORTS + ("sqlite3",) + (() if node in storage_tree.body else ("psycopg",))
-            for name in names:
-                check(name.split(".")[0] in allowed, f"mnemosyne_storage import {name!r} is allowed", "airgap")
-
     for forbidden_mod in ("subprocess", "socket", "requests", "sympy", "numpy", "sqlite3"):
         check(forbidden_mod not in imported_modules, f"Forbidden module {forbidden_mod} not imported", "airgap")
 
@@ -8675,7 +11293,6 @@ def cmd_selftest(_store: StateStore, args: argparse.Namespace) -> Dict[str, Any]
     os.environ["MNEMOSYNE_TODAY"] = "2026-10-18"
     old_anki_auto = os.environ.get("MNEMOSYNE_ANKI_AUTO")
     os.environ["MNEMOSYNE_ANKI_AUTO"] = "0"  # never touch a live Anki during selftest
-    db_ledger: Any = None  # set while testing against --database; its speed is not ours to gate
     try:
         with tempfile.TemporaryDirectory(prefix="mnemosyne_selftest_") as tmp_root_str:
             tmp_root = Path(tmp_root_str).resolve()
@@ -8699,7 +11316,7 @@ def cmd_selftest(_store: StateStore, args: argparse.Namespace) -> Dict[str, Any]
 
             check(gate.vault_root == test_vault, "VaultGate resolves isolated test_vault", "vaultgate")
             check(gate.state_dir == test_state, "VaultGate resolves isolated test_state", "vaultgate")
-            check(not test_vault.is_relative_to(gate.repo_root), "The ledger never lives inside the engine's repository", "vaultgate")
+            check(gate.mirror_state_dir is None, "Isolated test_vault disables real repo state mirror", "vaultgate")
 
             # ------------------------------------------------------------------
             # 2. VaultGate Sanctuary & Traversal Guards (Exit Code 2)
@@ -8870,44 +11487,6 @@ def cmd_selftest(_store: StateStore, args: argparse.Namespace) -> Dict[str, Any]
             )
 
             # ------------------------------------------------------------------
-            # 3b. Settings and storage
-            # ------------------------------------------------------------------
-            def flags(**given: Any) -> argparse.Namespace:
-                return argparse.Namespace(**{"vault": None, "state_dir": None, "database": None, "workspace": None, **given})
-
-            setting_vars = ("MNEMOSYNE_CONFIG", "MNEMOSYNE_STATE_DIR", *Settings.KEYS.values())
-            saved_env = {k: os.environ.pop(k, None) for k in setting_vars}
-            try:
-                os.environ["MNEMOSYNE_CONFIG"] = str(tmp_root / "conf" / "config.json")
-                bare_root = tmp_root / "engine-only"
-                check_raises(lambda: VaultGate(repo_root=bare_root), ValidationError, 1, "No configured vault is an error, not a guess", "storage")
-                own_vault = tmp_root / "Own Vault"
-                own_vault.mkdir()
-                db_url = f"sqlite://{tmp_root}/study.db"
-                cmd_config(flags(action="set", key="vault", value=str(own_vault)))
-                db_set = cmd_config(flags(action="set", key="database", value=db_url))
-                check("storage copy" in db_set.get("next_step", ""), "Choosing an empty database points at storage copy", "storage")
-                check(Settings.path().stat().st_mode & 0o077 == 0, "The config file is private to its owner", "storage")
-                check(open_store(flags()).ledger.backend == "sqlite" and open_store(flags()).gate.vault_root == own_vault, "Config file selects vault and database", "storage")
-                check(open_store(flags(vault=str(test_vault))).ledger.backend == "files", "An explicit --vault never uses the configured database", "storage")
-                os.environ["MNEMOSYNE_VAULT_PATH"] = str(test_vault)
-                check(open_store(flags(database="files")).gate.vault_root == test_vault, "Environment wins over the config file", "storage")
-                check_raises(lambda: cmd_config(flags(action="set", key="vault", value=str(tmp_root / "typo"))), ValidationError, 1, "A vault folder that does not exist is refused", "storage")
-                check_raises(lambda: cmd_config(flags(action="set", key="database", value="oracle://x/y")), StorageError, 1, "An unsupported database is refused", "storage")
-                check(_safe_url("postgresql://me:hunter2@db.example:5432/study?password=hunter3") == "postgresql://me@db.example:5432/study", "Printed URLs carry no password", "storage")
-            finally:
-                for k, v in saved_env.items():
-                    os.environ.pop(k, None)
-                    if v is not None:
-                        os.environ[k] = v
-
-            # Sections 4 onwards run on the ledger being tested: files, or the database given with --database
-            if getattr(args, "database", None):
-                store = StateStore(gate, lock_timeout_s=5.0, database_url=args.database, workspace=f"selftest-{uuid.uuid4().hex}")
-                db_ledger = store.ledger
-                store.ensure_initialized()
-
-            # ------------------------------------------------------------------
             # 4. DAGEngine: Kahn's Topo-Sort, Cycles, Schema & Frontier Probe
             # ------------------------------------------------------------------
             # Cycle detection
@@ -9070,7 +11649,6 @@ def cmd_selftest(_store: StateStore, args: argparse.Namespace) -> Dict[str, Any]
                         "slug": "consensus-raft",
                         "title": "Raft Distributed Consensus",
                         "domain": "Distributed Systems",
-                        "note_target": "04 - Permanent",
                         "goal": "Implement Raft consensus from first principles",
                         "nodes": list(reversed(chain_nodes)),  # Purposely reversed to test Kahn's sort!
                     }
@@ -9111,29 +11689,10 @@ def cmd_selftest(_store: StateStore, args: argparse.Namespace) -> Dict[str, Any]
             check(pr3["teach_from"] == "step-5", "Teach plan anchored at step-5", "dag")
             check(pr3["probes_taken"] == 3 and pr3["probes_taken"] <= pr3["max_probes"], "Probe count within logarithmic bound", "dag")
 
-            # A probe pass is provisional: it unlocks the frontier but grades and graduates nothing
+            # Verify prerequisite propagation (weight=0.5) occurred on step-1..step-3
             t_loaded = store.load_topic("consensus-raft")
             by_id_loaded = {n["id"]: n for n in t_loaded["nodes"]}
-            check(all(DAGEngine.is_node_provisional(by_id_loaded[f"step-{i}"]) for i in range(1, 5)), "Probe pass marks step-1..step-4 provisional", "dag")
-            check(not any(DAGEngine.is_node_attempted(by_id_loaded[f"step-{i}"]) for i in range(1, 9)), "Probe pass leaves every node ungraded", "dag")
-            check(store.read_jsonl("receipts", "consensus-raft.jsonl") == [], "Probe pass writes no receipts", "dag")
-            check(DAGEngine.are_prerequisites_met(by_id_loaded["step-5"], by_id_loaded), "Provisional step-4 unlocks step-5", "dag")
-            check(not DAGEngine.are_prerequisites_met(by_id_loaded["step-6"], by_id_loaded), "Ungraded step-5 keeps step-6 locked", "dag")
-            nx_probe = cmd_next(store, argparse.Namespace(topic="consensus-raft", frontier_of=None, due=False, interleave=False))
-            check(nx_probe["due_count"] == 0 and [q["node"] for q in nx_probe["unlocked_new"]] == ["step-5"], "Only step-5 is offered as new after the probe", "dag")
-            os.environ["MNEMOSYNE_TODAY"] = by_id_loaded["step-1"]["provisional"]["due"]
-            nx_verify = cmd_next(store, argparse.Namespace(topic="consensus-raft", frontier_of=None, due=False, interleave=False))
-            check({(q["node"], q["action"]) for q in nx_verify["due"]} == {(f"step-{i}", "verify") for i in range(1, 5)}, "Provisional nodes come due for a first blind check", "dag")
-            os.environ["MNEMOSYNE_TODAY"] = "2026-10-18"
-
-            # The mastery rule: only a blind score >= 3 earns 'review'
-            for prev, score, blind, want in (
-                ("new", 1, True, "learning"), ("new", 2, True, "learning"), ("new", 3, True, "review"),
-                ("learning", 2, True, "learning"), ("learning", 4, True, "review"),
-                ("review", 2, True, "review"), ("review", 1, True, "learning"),
-                ("learning", 4, False, "learning"), ("review", 3, False, "review"), ("review", 1, False, "learning"),
-            ):
-                check(DAGEngine.next_node_state(prev, score, blind=blind) == want, f"{prev} + score {score} (blind={blind}) -> {want}", "dag")
+            check(by_id_loaded["step-3"].get("implicit_credit") == 0.5, "Prerequisite propagation recorded weight=0.5 on step-3", "dag")
 
             # ------------------------------------------------------------------
             # 5. FSRS-4.5 Analytical Equations, Slip Floor & Dose Caps
@@ -9330,27 +11889,6 @@ def cmd_selftest(_store: StateStore, args: argparse.Namespace) -> Dict[str, Any]
                 "stash_receipt",
             )
 
-            # No sealed answer, no score
-            for label, bad_payload in (
-                ("topic and node only", {"topic": "consensus-raft", "node": "step-6", "score": 4, "production": "trust me"}),
-                ("unknown sid", {"sid": "direct-1", "topic": "consensus-raft", "node": "step-6", "score": 4}),
-            ):
-                check_raises(
-                    lambda b=bad_payload: cmd_receipt(store, argparse.Namespace(file=None, json=json.dumps(b))),
-                    ValidationError, 1, f"Receipt without a sealed answer rejected ({label})", "stash_receipt",
-                )
-            sealed_6 = cmd_stash(store, argparse.Namespace(action="add", file=None, json=json.dumps({"topic": "consensus-raft", "node": "step-6", "production": "Draft", "confidence": 2})))
-            for label, extra in (
-                ("missing stash_sha256", {}),
-                ("different node", {"stash_sha256": sealed_6["stash_sha256"], "node": "step-7"}),
-                ("different production", {"stash_sha256": sealed_6["stash_sha256"], "production": "Better draft"}),
-            ):
-                check_raises(
-                    lambda e=extra: cmd_receipt(store, argparse.Namespace(file=None, json=json.dumps({"sid": sealed_6["sid"], "score": 4, **e}))),
-                    ValidationError, 1, f"Receipt that differs from its sealed answer rejected ({label})", "stash_receipt",
-                )
-            cmd_stash(store, argparse.Namespace(action="pop", sid=sealed_6["sid"]))
-
             # Test stash pop & clear
             s_tmp = cmd_stash(
                 store,
@@ -9435,16 +11973,27 @@ def cmd_selftest(_store: StateStore, args: argparse.Namespace) -> Dict[str, Any]
             # ------------------------------------------------------------------
             synth_res = cmd_synthesize(store, argparse.Namespace(topic="consensus-raft", all_nodes=False))
             check(synth_res["ok"] is True, "cmd_synthesize succeeds", "md_sync")
-            check(synth_res["compiled_notes_count"] == 1, "Only the answered node (step-5) is compiled; provisional nodes get no note", "md_sync")
+            check(build_arg_parser().parse_args(["synthesize", "--all"]).all_nodes is False, "synthesize --all means all topics, not notes about ideas that were not learned", "md_sync")
+            check(synth_res["compiled_notes_count"] == 5, "5 credited nodes (step-1..step-5) compiled to Markdown", "md_sync")
+            check({n["status"] for n in synth_res["compiled_notes"]} == {"fleeting"}, "One right answer does not make a permanent note", "md_sync")
+            raft_home = test_vault / topic_folder(store.load_topic("consensus-raft"))
+            check("✅ Remembered" not in (raft_home / "Raft Distributed Consensus MoC.md").read_text(encoding="utf-8"), "The MoC gives no ✅ to a fleeting note", "md_sync")
+            # The checks below are about permanent notes: remember these five on a later day
+            topic_later = store.load_topic("consensus-raft")
+            for nd in topic_later["nodes"][:5]:
+                nd["recall"]["later"] = "2026-10-19"
+            store.save_topic(topic_later)
+            synth_res = cmd_synthesize(store, argparse.Namespace(topic="consensus-raft", all_nodes=False))
+            check({n["status"] for n in synth_res["compiled_notes"]} == {"permanent"}, "Remembered on a later day: the notes become permanent", "md_sync")
 
-            moc_file = test_vault / "00 - Maps of Content" / "Raft Distributed Consensus MoC.md"
-            check(moc_file.is_file(), "Topic MoC.md created in 00 - Maps of Content/", "md_sync")
+            moc_file = raft_home / "Raft Distributed Consensus MoC.md"
+            check(moc_file.is_file(), "The map is in the folder of the topic", "md_sync")
             moc_text = moc_file.read_text(encoding="utf-8")
             check("flowchart TD" in moc_text and "✅" in moc_text and "🔒" in moc_text, "MoC contains Mermaid DAG and mastery badges", "md_sync")
 
             # RFC-002: Native Obsidian Canvas verification
-            canvas_file = test_vault / "04 - Permanent" / "Visualizations" / "Canvases" / "Raft Distributed Consensus.canvas"
-            check(canvas_file.is_file(), "Topic .canvas created in 04 - Permanent/Visualizations/Canvases/", "md_sync")
+            canvas_file = raft_home / "Raft Distributed Consensus.canvas"
+            check(canvas_file.is_file(), "The canvas is in the folder of the topic", "md_sync")
             canvas_data = json.loads(canvas_file.read_text(encoding="utf-8"))
             check("nodes" in canvas_data and "edges" in canvas_data, "Canvas has nodes and edges", "md_sync")
             check(any(n.get("type") == "group" for n in canvas_data["nodes"]), "Canvas contains cluster group", "md_sync")
@@ -9454,8 +12003,8 @@ def cmd_selftest(_store: StateStore, args: argparse.Namespace) -> Dict[str, Any]
             # RFC-002: World Model Canvas verification
             cv_res = cmd_canvas(store, argparse.Namespace(topic=None, global_model=True, all=True))
             check(cv_res["ok"] is True, "cmd_canvas succeeds", "md_sync")
-            wm_file = test_vault / "04 - Permanent" / "Visualizations" / "Canvases" / "Mnemosyne World Model.canvas"
-            check(wm_file.is_file(), "Mnemosyne World Model.canvas created in 04 - Permanent/Visualizations/Canvases/", "md_sync")
+            wm_file = test_vault / WORLD_FOLDER / "Mnemosyne World Model.canvas"
+            check(wm_file.is_file(), "The canvas of all topics is one of the maps of content", "md_sync")
             wm_data = json.loads(wm_file.read_text(encoding="utf-8"))
             check(len(wm_data["nodes"]) > 0, "World model canvas has nodes", "md_sync")
 
@@ -9465,8 +12014,108 @@ def cmd_selftest(_store: StateStore, args: argparse.Namespace) -> Dict[str, Any]
             check("Think Out Loud" in dock_html, "Study dock HTML contains Think Out Loud area", "md_sync")
             check("toggleDictation()" in dock_html, "Study dock HTML contains dictation handler", "md_sync")
 
-            note5_file = test_vault / "04 - Permanent" / "Consensus Step 5.md"
-            check(note5_file.is_file(), "Compiled note exists in 04 - Permanent/", "md_sync")
+            # TASK-11: the canvas dock reveals the graph by progress and never shows an answer early
+            canvas_html = _generate_dock_canvas_html()
+            check("Mnemosyne — Study Dock" in canvas_html and 'id="stage"' in canvas_html, "Canvas dock HTML has its stage", "md_sync")
+            check("Think Out Loud" in canvas_html and "toggleDictation(" in canvas_html, "Canvas dock keeps Think Out Loud and dictation", "md_sync")
+            check("https://" not in canvas_html, "Canvas dock loads nothing from outside", "md_sync")
+            dock_fonts = re.findall(r"/fonts/([a-z0-9-]+\.woff2)", canvas_html)
+            check(len(dock_fonts) == 5 and all((DOCK_FONTS_DIR / f).is_file() for f in dock_fonts), "Every font of the canvas dock is in assets/fonts", "md_sync")
+            dock_day = current_date()
+            def dock_node(nid: str, requires: List[str], due_in: Optional[int]) -> Dict[str, Any]:
+                fsrs = {"s": 5.0, "d": 5.0, "due": (dock_day + timedelta(days=due_in)).isoformat(),
+                        "last": (dock_day - timedelta(days=5)).isoformat(), "reps": 2} if due_in is not None else None
+                return {"id": nid, "title": f"TITLE-{nid}", "claim": f"CLAIM-{nid}", "probe": f"PROBE-{nid}", "rubric": ["r"],
+                        "edges": {"requires": requires}, "state": "review" if fsrs else "new", "fsrs": fsrs}
+            store.save_topic({"slug": "dock-check", "title": "Dock check", "domain": "Test", "nodes": [
+                dock_node("fresh", [], 9), dock_node("late", [], -1), dock_node("open", ["fresh"], None), dock_node("far", ["open"], None),
+            ]})
+            def dock_nodes() -> Dict[str, Dict[str, Any]]:
+                world = build_dock_world(store)
+                return {n["id"]: n for t in world["topics"] if t["slug"] == "dock-check" for n in t["nodes"]}
+            seen = dock_nodes()
+            check([seen[k]["status"] for k in ("fresh", "late", "open", "far")] == ["known", "due", "ready", "locked"], "Canvas dock states follow progress", "md_sync")
+            check("CLAIM-fresh" in json.dumps(seen["fresh"]) and abs(seen["fresh"]["memory"] - 0.9) < 0.001, "A remembered node shows its claim and its recall chance", "md_sync")
+            check(not any(f"CLAIM-{k}" in json.dumps(seen[k]) for k in ("late", "open", "far")), "No claim is sent while an answer is owed", "md_sync")
+            check("TITLE" not in json.dumps(seen["far"]) and "PROBE" not in json.dumps(seen["far"]), "A node that is not reached yet has no title or probe", "md_sync")
+            rev_before = dock_rev(store)
+            stash_before = store.read_jsonl("stash.jsonl")
+            store.write_jsonl(stash_before + [{"topic": "dock-check", "node": "late", "production": "mine"}], "stash.jsonl")
+            seen = dock_nodes()
+            check(seen["late"]["waiting"] and seen["late"]["claim"] == "CLAIM-late" and seen["late"]["words"] == "mine", "The claim is sent once the answer is committed", "md_sync")
+            check(not any(q["node"] == "late" for q in build_dock_world(store)["queue"]), "An answer that waits for grading leaves the study queue", "md_sync")
+            check(dock_rev(store) != rev_before, "The dock notices a changed state", "md_sync")
+            class Desk:
+                """Stands in for the grader of scripts/dock.py."""
+                tick, failed, busy = 1, {}, True
+                def is_grading(self, _sid: Any) -> bool:
+                    return self.busy
+            desk = Desk()
+            world = build_dock_world(store, desk)
+            check(world["grader"] is True and world["grading"] == 1, "The dock knows how many answers are being graded", "md_sync")
+            rev_busy = dock_rev(store, desk)
+            desk.tick = 2
+            check(dock_rev(store, desk) != rev_busy, "The dock notices progress of the grader", "md_sync")
+            check(build_dock_world(store)["grader"] is False, "Without a grader the dock says so", "md_sync")
+            lesson = {"problem": "P", "guess": "G?", "idea": "I", "examples": [{"show": "a", "say": "b"}], "exercise": {"ask": "Q", "answer": "A"}, "drawing": "<svg/>"}
+            check(DAGEngine.lesson_problems(None) == [] and DAGEngine.lesson_problems(lesson) == [], "A lesson is optional", "md_sync")
+            for broken in ({"problem": ""}, {"idea": None}, {"examples": ["a"]}, {"exercise": {"ask": "Q"}}, {"drawing": "<img src=x>"}, {"hint": 3}):
+                check(len(DAGEngine.lesson_problems({**lesson, **broken})) == 1, f"A lesson with a wrong {next(iter(broken))} is rejected", "md_sync")
+            told = lesson_request({"id": "n", "title": "T", "rubric": ["r"], "lesson": lesson}, {"step": "missed", "attempt": "2"}, {"probe": "Q?", "production": "mine", "rationale": "why"})
+            check(told["learner"] == "mine" and told["attempt"] == 2 and "drawing" not in told["lesson"] and told["grade"]["criteria"] == ["r"], "The teacher gets the lesson and the graded answer", "md_sync")
+            check("lesson" not in json.dumps(build_dock_world(store)["topics"][0]["nodes"]), "A lesson is only sent when its card is opened", "md_sync")
+            check([seen[k]["passed"] for k in ("fresh", "open")] == [True, False], "The page knows which ideas were answered right", "md_sync")
+            store.write_jsonl(stash_before, "stash.jsonl")
+            store.state_path("topics", "dock-check.json").unlink()
+
+            # Another website open in the browser must not read or change anything through the dock
+            bound_before = MnemosyneStudyDockHandler.store
+            MnemosyneStudyDockHandler.store = store
+            dock_port = 7654
+            class DockVisitor:
+                """One request, handed to the dock without opening a port."""
+                def __init__(self, raw: bytes) -> None:
+                    self.raw, self.reply = raw, b""
+                def makefile(self, *_args: Any) -> Any:
+                    f = tempfile.TemporaryFile()
+                    f.write(self.raw)
+                    f.seek(0)
+                    return f
+                def sendall(self, data: bytes) -> None:
+                    self.reply += bytes(data)
+            def dock_ask(method: str, path: str, headers: Dict[str, str], body: Optional[str] = None) -> Tuple[int, Dict[str, str]]:
+                data = (body or "").encode("utf-8")
+                sent = {"Host": f"127.0.0.1:{dock_port}", "Content-Length": str(len(data)), **headers}
+                visitor = DockVisitor(f"{method} {path} HTTP/1.0\r\n".encode() + "".join(f"{k}: {v}\r\n" for k, v in sent.items()).encode() + b"\r\n" + data)
+                MnemosyneStudyDockHandler(visitor, ("127.0.0.1", 0), None)
+                lines = visitor.reply.split(b"\r\n\r\n", 1)[0].decode("latin-1").split("\r\n")
+                return int(lines[0].split()[1]), {k.lower(): v for k, v in (line.split(": ", 1) for line in lines[1:])}
+            try:
+                own = f"http://127.0.0.1:{dock_port}"
+                answer = json.dumps({"topic": "x", "node": "x", "production": "x"})
+                status, headers = dock_ask("GET", "/api/rev", {"Sec-Fetch-Site": "same-origin"})
+                check(status == 200 and "access-control-allow-origin" not in headers, "The dock page reads its data, and no other site is invited to", "md_sync")
+                check(dock_ask("GET", "/api/rev", {})[0] == 200, "Command line tools can still read the dock API", "md_sync")
+                check(dock_ask("POST", "/api/tutor", {"Origin": own}, "{}")[0] == 409 and dock_ask("GET", "/api/tutor?id=1", {})[0] == 409, "Without Claude the dock says that it has no teacher", "md_sync")
+                check(dock_ask("POST", "/api/stash", {"Origin": own}, "not json")[0] == 400, "The dock page may post", "md_sync")
+                stash_was = store.read_jsonl("stash.jsonl")
+                for label, method, path, sent in (
+                    ("reads the API", "GET", "/api/world", {"Sec-Fetch-Site": "cross-site"}),
+                    ("posts an answer", "POST", "/api/stash", {"Origin": "https://evil.example", "Content-Type": "text/plain"}),
+                    ("posts from a sandboxed frame", "POST", "/api/stash", {"Origin": "null"}),
+                    ("posts from another local port", "POST", "/api/stash", {"Origin": "http://127.0.0.1:1"}),
+                    ("points its domain at this computer", "GET", "/api/world", {"Host": f"evil.example:{dock_port}"}),
+                    ("does the same to post", "POST", "/api/stash", {"Host": f"evil.example:{dock_port}", "Origin": f"http://evil.example:{dock_port}"}),
+                ):
+                    check(dock_ask(method, path, sent, answer if method == "POST" else None)[0] == 403, f"The dock refuses a website that {label}", "md_sync")
+                check(store.read_jsonl("stash.jsonl") == stash_was, "Refused requests leave the stash as it was", "md_sync")
+                check(dock_ask("GET", "/", {})[1].get("x-frame-options") == "DENY", "No website can show the dock inside its own page", "md_sync")
+            finally:
+                MnemosyneStudyDockHandler.store = bound_before
+
+
+            note5_file = raft_home / "Consensus Step 5.md"
+            check(note5_file.is_file(), "The note is in the folder of the topic", "md_sync")
             note5_text = note5_file.read_text(encoding="utf-8")
 
             # Verify all 5 epistemological blocks & unquoted sr-due
@@ -9509,7 +12158,7 @@ def cmd_selftest(_store: StateStore, args: argparse.Namespace) -> Dict[str, Any]
 
             # OPT-01 Fast-Path: Unchanged notes are skipped in O(1) via os.stat()
             sr_fast = cmd_sync_sr(store, argparse.Namespace(topic="consensus-raft"))
-            check(sr_fast["fast_skipped"] == 1 and sr_fast["reconciled_count"] == 0, "OPT-01 stat() fast-path skips the unchanged note", "md_sync")
+            check(sr_fast["fast_skipped"] == 5 and sr_fast["reconciled_count"] == 0, "OPT-01 stat() fast-path skips all 5 unchanged notes", "md_sync")
 
             # Reverse sync-sr: Simulate an external review in Obsidian SR plugin (sr-due changed, sr-ease increased by +10 -> Easy G=4)
             mod_sr_text = re_text.replace("sr-due: 2026-10-22", "sr-due: 2026-10-30").replace("sr-interval: 4", "sr-interval: 12").replace("sr-ease: 221", "sr-ease: 231")
@@ -9591,14 +12240,12 @@ def cmd_selftest(_store: StateStore, args: argparse.Namespace) -> Dict[str, Any]
                 ),
             )
             synth_fl = cmd_synthesize(store, argparse.Namespace(topic="consensus-raft", all_nodes=False))
-            fleeting6_file = test_vault / "05 - Fleeting" / "mnemosyne" / "Raft Distributed Consensus" / "Consensus Step 6.md"
-            perm6_file = test_vault / "04 - Permanent" / "Consensus Step 6.md"
-            check(fleeting6_file.is_file(), "Unmastered node (score <= 2) compiles to 05 - Fleeting/mnemosyne/<Topic>/<Node>.md", "md_sync")
-            check(not perm6_file.is_file(), "Unmastered node does not prematurely appear in 04 - Permanent/", "md_sync")
-            fl6_text = fleeting6_file.read_text(encoding="utf-8")
+            note6_file = raft_home / "Consensus Step 6.md"
+            check(note6_file.is_file(), "An idea that is still being learned has its note in the same folder", "md_sync")
+            fl6_text = note6_file.read_text(encoding="utf-8")
             check('status: "fleeting"' in fl6_text, "Fleeting note has status: 'fleeting' in YAML frontmatter", "md_sync")
             moc_fl_text = moc_file.read_text(encoding="utf-8")
-            check("05 - Fleeting/mnemosyne/Raft Distributed Consensus/Consensus Step 6" in moc_fl_text, "MoC links 🔄 fleeting node to its fleeting note", "md_sync")
+            check("| [[Consensus Step 6]] | 🔄" in moc_fl_text, "The map links the note of an idea that is being learned", "md_sync")
 
             # User writes custom YAML and personal prose in the fleeting draft before graduation
             fl6_customized = (
@@ -9607,50 +12254,209 @@ def cmd_selftest(_store: StateStore, args: argparse.Namespace) -> Dict[str, Any]
                 + fl6_text[4:]
                 + "\nUser fleeting margin note that MUST survive graduation to Permanent!\n"
             )
-            fleeting6_file.write_text(fl6_customized, encoding="utf-8")
+            note6_file.write_text(fl6_customized, encoding="utf-8")
 
-            # Now learner masters step-6 (score = 3, rating = good) -> graduates to 04 - Permanent/
-            st6_grad = cmd_stash(
-                store,
-                argparse.Namespace(
-                    action="add",
-                    file=None,
-                    json=json.dumps({
-                        "topic": "consensus-raft",
-                        "node": "step-6",
-                        "production": "Complete derivation of step 6 consensus safety and quorum intersection.",
-                        "confidence": 4,
-                        "kind": "encode",
-                    }),
-                ),
-            )
-            cmd_receipt(
-                store,
-                argparse.Namespace(
-                    positional_file=None,
-                    file=None,
-                    json=json.dumps({
-                        "sid": st6_grad["sid"],
-                        "stash_sha256": st6_grad["stash_sha256"],
-                        "topic": "consensus-raft",
-                        "node": "step-6",
-                        "grade": "recalled",
-                        "rating": "good",
-                        "score": 3,
-                        "produced": True,
-                        "confidence": 4,
-                        "production": "Complete derivation of step 6 consensus safety and quorum intersection.",
-                        "rationale": "Mastered all rubric criteria -> graduates to permanent.",
-                    }),
-                ),
-            )
+            # Now learner masters step-6 (score = 3, rating = good), and remembers it on the next day
+            def answer(topic: str, node: str, score: int, day: str, **extra: Any) -> Dict[str, Any]:
+                """One answer from stash to receipt, the way the dock and the skills do it."""
+                item = {"topic": topic, "node": node, "production": f"Answer of {day}, worth {score}.",
+                        "confidence": 3, "kind": "review", "captured_at": f"{day}T12:00:00Z", **extra}
+                put = cmd_stash(store, argparse.Namespace(action="add", file=None, json=json.dumps(item)))
+                env = cmd_stash(store, argparse.Namespace(action="export-assessor", sid=put["sid"], out=None))
+                verdict = {"sid": put["sid"], "stash_sha256": put["stash_sha256"], "score": score, "produced": True}
+                done = cmd_receipt(store, argparse.Namespace(positional_file=None, file=None, json=json.dumps(verdict)))
+                return {**done["results"][0], "envelope": env}
+
+            answer("consensus-raft", "step-6", 3, "2026-10-18", production="Complete derivation of step 6, first time.")
             cmd_synthesize(store, argparse.Namespace(topic="consensus-raft", all_nodes=False))
-            check(perm6_file.is_file(), "Graduated node (score >= 3) compiled into 04 - Permanent/", "md_sync")
-            check(not fleeting6_file.exists(), "Obsolete fleeting draft unlinked upon graduation to prevent duplicates", "md_sync")
-            perm6_text = perm6_file.read_text(encoding="utf-8")
-            check('status: "permanent"' in perm6_text, "Graduated note has status: 'permanent'", "md_sync")
-            check('fleeting_origin: "study-session-oct-18"' in perm6_text, "Custom YAML property migrated from fleeting draft to permanent note", "md_sync")
-            check("User fleeting margin note that MUST survive graduation to Permanent!" in perm6_text, "User prose outside markers migrated from fleeting draft to permanent note", "md_sync")
+            check('status: "fleeting"' in note6_file.read_text(encoding="utf-8"), "A right answer on the first day keeps the note fleeting", "md_sync")
+            answer("consensus-raft", "step-6", 3, "2026-10-19", production="Complete derivation of step 6, from memory.")
+            cmd_synthesize(store, argparse.Namespace(topic="consensus-raft", all_nodes=False))
+            perm6_text = note6_file.read_text(encoding="utf-8")
+            check('status: "permanent"' in perm6_text and "  - fleeting" not in perm6_text, "Graduated note has status: 'permanent'", "md_sync")
+            check('fleeting_origin: "study-session-oct-18"' in perm6_text, "Custom YAML property survives graduation", "md_sync")
+            check("User fleeting margin note that MUST survive graduation to Permanent!" in perm6_text, "User prose outside markers survives graduation", "md_sync")
+
+            # One folder per topic: default, own folder, and what happens to a note when it gets a new name or place
+            check(topic_folder({"slug": "s", "title": "Raft: A/B", "domain": "Systems"}) == f"02 - Areas/Systems/{VaultGate.sanitize_title('Raft: A/B')}", "The default folder is area, then title", "md_sync")
+            check(raft_home.parent.parent == test_vault / "02 - Areas", "A topic lives in its area", "md_sync")
+            for wrong in ("05 - Fleeting/x", "02 - Areas", "02 - Areas/../x", "/02 - Areas/x", "02 - Areas//x", 3):
+                check_raises(lambda w=wrong: DAGEngine.validate_and_sort_dag({"slug": "f", "folder": w, "nodes": [{"id": "a", "unconditional_truth": "U", "motivated_discovery": "M", "claim": "C", "probe": "Q?", "rubric": ["r"]}]}), ValidationError, 1, f"The folder {wrong!r} is rejected", "md_sync")
+            old_place = test_vault / "04 - Permanent" / "Consensus Step 6.md"
+            old_place.parent.mkdir(parents=True, exist_ok=True)
+            note6_file.rename(old_place)
+            moved = store.load_topic("consensus-raft")
+            node6 = next(n for n in moved["nodes"] if n["id"] == "step-6")
+            node6["obsidian"]["note_path"] = "04 - Permanent/Consensus Step 6.md"
+            node6["title"] = "6 The last step"
+            node6["lesson"] = {"problem": "SECRET-problem", "guess": "G?", "idea": "Two lines\nof idea.", "why": "Because.", "drawing": "<svg viewBox='0 0 1 1'><g/></svg>",
+                               "examples": [{"show": "a | b", "say": "[[x]]"}], "exercise": {"ask": "Do it", "answer": "Done"}}
+            store.save_topic(moved)
+            cmd_synthesize(store, argparse.Namespace(topic="consensus-raft", all_nodes=False))
+            named_file = raft_home / "6 The last step.md"
+            named = named_file.read_text(encoding="utf-8")
+            check(not old_place.exists() and not note6_file.exists(), "A renamed note leaves no copy in the old place", "md_sync")
+            check("User fleeting margin note" in named and 'fleeting_origin: "study-session-oct-18"' in named and "# 6 The last step\n" in named, "The user's own text moves with the note", "md_sync")
+            check("> [!abstract] The idea\n> Two lines\n> of idea." in named and "| a \\| b |" in named and "[!success]- Answer" in named, "The note shows the lesson", "md_sync")
+            check("Unconditional Truth" not in named and "SECRET-problem" not in named, "A lesson note has no academic blocks", "md_sync")
+            drawn = raft_home / "drawings" / "6 The last step.svg"
+            check(drawn.is_file() and "<rect" in drawn.read_text(encoding="utf-8") and "drawings/6 The last step.svg]]" in named, "The drawing is a file next to the note", "md_sync")
+            unseen = MDCompiler.canvas_text({"id": "new", "title": "New", "claim": "SECRET-idea", "state": "new"}, "🔒")
+            check(unseen == "### New\n🔒", "The canvas does not tell an idea before its lesson", "md_sync")
+
+            # ------------------------------------------------------------------
+            # Learning rules: what a wrong answer, one right answer and a harder question may change
+            # ------------------------------------------------------------------
+            def rule_node(nid: str, requires: List[str], **extra: Any) -> Dict[str, Any]:
+                return {"id": nid, "unconditional_truth": "UT", "motivated_discovery": "MD", "claim": f"Claim {nid}.",
+                        "probe": f"Plain question about {nid}?", "rubric": [f"plain criterion {nid}"],
+                        "edges": {"requires": requires}, **extra}
+            harder_two = [{"probe": f"Harder question {i}?", "rubric": [f"harder criterion {i}"]} for i in (1, 2)]
+            rules_dag = {"slug": "rules", "nodes": [
+                rule_node("base", [], transfer_probes=harder_two), rule_node("next", ["base"]),
+                rule_node("single", [], transfer_probe="The only harder question?"),
+            ]}
+            def add_rules(dag: Dict[str, Any]) -> Dict[str, Any]:
+                return cmd_validate_dag(store, argparse.Namespace(file=None, json=json.dumps(dag), topic=None, allow_stem_overlap=False, dry_run=False, replace=True, extend=False))
+            add_rules(rules_dag)
+            def rule_state(nid: str) -> Dict[str, Any]:
+                return next(n for n in store.load_topic("rules")["nodes"] if n["id"] == nid)
+            def opened() -> bool:
+                todo = cmd_next(store, argparse.Namespace(topic="rules", frontier_of=None, due=False, interleave=False))
+                return "next" in [q["node"] for q in todo["unlocked_new"]]
+            def asks(nid: str) -> Tuple[str, str]:
+                q = Progress.next_question(rule_state(nid))
+                return q["action"], q["probe"]
+            plain, first_q, second_q = ("review", "Plain question about base?"), ("transfer", "Harder question 1?"), ("transfer", "Harder question 2?")
+
+            for bad_list, why in (
+                ([{"probe": "Q?"}], "without criteria"), (["Q?"], "that is only a text"),
+                ([harder_two[0], harder_two[0]], "that is repeated"), ("Q?", "outside a list"),
+            ):
+                check_raises(
+                    lambda b=bad_list: DAGEngine.validate_and_sort_dag({"slug": "bad", "nodes": [rule_node("base", [], transfer_probes=b)]}),
+                    ValidationError, 1, f"A harder question {why} is rejected", "learning_rules",
+                )
+
+            check(not opened(), "The next idea starts closed", "learning_rules")
+            answer("rules", "base", 1, "2026-10-01", kind="encode")
+            check(not opened(), "A wrong answer keeps the next idea closed", "learning_rules")
+            check_raises(
+                lambda: cmd_unlock(store, argparse.Namespace(topic="rules", node="next", force=False)),
+                ValidationError, 1, "unlock refuses an idea whose prerequisite was only tried", "learning_rules",
+            )
+            answer("rules", "base", 2, "2026-10-01", kind="relearn")
+            check(rule_state("base")["state"] == "learning" and not opened(), "A partly right answer keeps it closed too", "learning_rules")
+            answer("rules", "base", 3, "2026-10-01", kind="relearn")
+            check(opened(), "The first right answer opens the next idea", "learning_rules")
+            check(not MDCompiler.is_node_graduated(rule_state("base")), "Right on the first day only: not permanent yet", "learning_rules")
+            answer("rules", "base", 4, "2026-10-01", kind="relearn")
+            check(not MDCompiler.is_node_graduated(rule_state("base")), "Twice on one day is still one day", "learning_rules")
+            answer("rules", "base", 1, "2026-10-04")
+            check(opened(), "Forgetting an idea later does not close what it opened", "learning_rules")
+            answer("rules", "base", 3, "2026-10-05")
+            check(MDCompiler.is_node_graduated(rule_state("base")), "Remembered on a later day: permanent", "learning_rules")
+            check(asks("base") == plain, "No harder question while the memory is young", "learning_rules")
+
+            grown = store.load_topic("rules")
+            for nd in grown["nodes"]:
+                if nd["id"] != "next":
+                    nd.update(state="review", recall={"first": "2026-01-01", "later": "2026-02-01"})
+                    nd["fsrs"] = {"s": 100.0, "d": 5.0, "due": "2026-06-01", "last": "2026-02-21", "interval": 100, "reps": 6, "lapses": 1}
+            store.save_topic(grown)
+            check(asks("base") == first_q, "A strong memory gets the first harder question", "learning_rules")
+            words_before = rule_state("base")["last_production"]
+            missed = answer("rules", "base", 1, "2026-06-01", probe=first_q[1], kind="transfer")
+            check(missed["envelope"]["rubric"] == ["harder criterion 1"], "The assessor gets the criteria of the question that was asked", "learning_rules")
+            held = rule_state("base")
+            check({k: held["fsrs"][k] for k in ("s", "d", "last", "reps", "lapses")} == {"s": 100.0, "d": 5.0, "last": "2026-02-21", "reps": 6, "lapses": 1}, "A missed harder question keeps the memory of the idea", "learning_rules")
+            check(held["fsrs"]["due"] == "2026-06-02" and held["state"] == "review", "The idea itself is asked on the next day", "learning_rules")
+            check(held["transfer"]["asked"] == 1 and held["transfer"]["passed"] == 0, "The miss is kept with the harder questions", "learning_rules")
+            check(held["last_production"] == words_before, "The note keeps the words about the idea itself", "learning_rules")
+            check(asks("base") == plain, "After a miss the plain question comes first", "learning_rules")
+            check(answer("rules", "base", 3, "2026-06-02")["fsrs"]["s"] > 100.0, "Remembering the idea strengthens it as usual", "learning_rules")
+            check(asks("base") == second_q, "The next harder question is another one", "learning_rules")
+            borrowed = answer("rules", "base", 4, "2026-10-01", probe=second_q[1], rubric=["plain criterion base"])
+            check(borrowed["envelope"]["rubric"] == ["harder criterion 2"] and borrowed["envelope"]["kind"] == "transfer", "A harder question sent as a plain review still gets its own criteria", "learning_rules")
+            check(asks("base") == plain, "The plain question closes the round", "learning_rules")
+            answer("rules", "base", 3, "2027-06-01")
+            again = Progress.next_question(rule_state("base"))
+            check(again["probe"] == first_q[1] and again["seen_before"] is True, "The second round says that the question was seen before", "learning_rules")
+            check(answer("rules", "base", 1, "2028-06-01")["fsrs"]["s"] < 100.0, "Forgetting the idea itself still weakens it", "learning_rules")
+
+            only = ("transfer", "The only harder question?")
+            check(asks("single") == only, "The older single harder question still works", "learning_rules")
+            check(answer("rules", "single", 3, "2026-06-01", probe=only[1], kind="transfer")["envelope"]["rubric"] == list(TRANSFER_RUBRIC), "Without criteria of its own it gets the general ones", "learning_rules")
+            check(asks("single")[0] == "review", "With one harder question the plain one takes turns with it", "learning_rules")
+            made_up = answer("rules", "single", 3, "2026-09-01", probe="Written by the tutor?", kind="transfer", rubric=["tutor criterion"])
+            check(made_up["envelope"]["rubric"] == ["tutor criterion"], "A new question from the tutor keeps the tutor's criteria", "learning_rules")
+
+            tracks = {n["id"]: (n.get("recall"), n.get("transfer")) for n in store.load_topic("rules")["nodes"]}
+            add_rules(rules_dag)
+            check({n["id"]: (n.get("recall"), n.get("transfer")) for n in store.load_topic("rules")["nodes"]} == tracks, "Importing the topic again keeps the progress", "learning_rules")
+            rates = cmd_retention(store, argparse.Namespace(topic="rules"))
+            check(rates["transfer"]["total"] == 4 and rates["transfer"]["recalled"] == 3, "Harder questions are counted apart from retention", "learning_rules")
+            check(rates["blind_reviews_count"] == 5, "Retention counts only the plain questions", "learning_rules")
+
+            # Levels: explain it, then use it, then judge with it, one step per review
+            stairs = [{"level": lv, "probe": f"{lv} {i}?", "rubric": [f"criterion {lv} {i}"]} for lv, i in (("judge", 1), ("use", 1), ("use", 2))]
+            check_raises(
+                lambda: DAGEngine.validate_and_sort_dag({"slug": "bad", "nodes": [rule_node("base", [], transfer_probes=[{**stairs[0], "level": "guess"}])]}),
+                ValidationError, 1, "An unknown level is rejected", "learning_rules",
+            )
+            add_rules({"slug": "stairs", "nodes": [rule_node("base", [], transfer_probes=stairs)]})
+            def step() -> Tuple[str, Optional[str], Dict[str, bool]]:
+                nd = store.load_topic("stairs")["nodes"][0]
+                q = Progress.next_question(nd)
+                return q["probe"], q.get("level"), Progress.levels(nd)
+            def climb(score: int, day: str) -> Dict[str, Any]:
+                asked = Progress.next_question(store.load_topic("stairs")["nodes"][0])
+                return answer("stairs", "base", score, day, probe=asked["probe"], kind=asked["action"])
+            plain_q = "Plain question about base?"
+            climb(2, "2026-01-01")
+            check(step() == (plain_q, None, {"explain": False, "use": False, "judge": False}), "An idea that is not explained right yet stays on the first step", "learning_rules")
+            climb(3, "2026-01-02")
+            check(step() == ("use 1?", "use", {"explain": True, "use": False, "judge": False}), "After explaining it right the next review asks to use it", "learning_rules")
+            sent = climb(1, "2026-01-05")
+            check(sent["envelope"]["rubric"] == ["criterion use 1"] and step()[0] == plain_q, "A miss brings back the plain question first", "learning_rules")
+            climb(3, "2026-01-06")
+            check(step()[0] == "use 2?", "Then another question of the same level", "learning_rules")
+            climb(2, "2026-01-10")
+            check(step()[:2] == ("use 1?", "use"), "Partly right keeps the level, and the questions take turns", "learning_rules")
+            climb(3, "2026-01-15")
+            check(step() == ("judge 1?", "judge", {"explain": True, "use": True, "judge": False}), "Using it right leads to judging", "learning_rules")
+            view = next(t for t in build_dock_world(store)["topics"] if t["slug"] == "stairs")["nodes"][0]
+            check(view["level"] in ("judge", "explain") and view["levels"] == {"explain": True, "use": True, "judge": False}, "The dock knows the steps", "learning_rules")
+            answer("stairs", "base", 1, "2026-02-01")
+            check(step()[0] == plain_q, "A forgotten idea is explained again before going on", "learning_rules")
+            climb(3, "2026-02-02")
+            climb(4, "2026-02-20")
+            check(step()[2] == {"explain": True, "use": True, "judge": True}, "The last step is kept", "learning_rules")
+            check(Progress.levels(rule_node("x", [], transfer_probes=harder_two)) == {}, "An idea without levels has no steps", "learning_rules")
+            strong = {**rule_node("x", [], transfer_probes=stairs), "state": "review", "recall": {"first": "2026-01-01"},
+                      "fsrs": {"s": 60.0, "d": 5.0, "due": "2026-03-01", "last": "2026-01-01", "interval": 60, "reps": 4, "lapses": 0}}
+            Progress.settle(strong, 3, date(2026, 3, 1), kind="transfer", probe="use 1?")
+            check(strong["fsrs"]["due"] == "2026-03-08" and strong["fsrs"]["s"] > 60.0, "With a step left the next review comes within a week, and the memory keeps its strength", "learning_rules")
+            Progress.settle(strong, 3, date(2026, 3, 8), kind="transfer", probe="judge 1?")
+            check(strong["fsrs"]["interval"] > 60, "After the last step the memory alone sets the date", "learning_rules")
+            stairs_lived = store.load_topic("stairs")["nodes"][0]
+            cmd_doctor(store, argparse.Namespace(repair=True))
+            stairs_rebuilt = store.load_topic("stairs")["nodes"][0]
+            check(all(stairs_rebuilt.get(p) == stairs_lived.get(p) for p in ("fsrs", "state", "recall", "transfer")), "doctor --repair rebuilds the steps", "learning_rules")
+
+            # doctor rebuilds the same state from the receipts, because it applies the same rules
+            add_rules({"slug": "replay", "nodes": [rule_node("base", [], transfer_probes=harder_two)]})
+            for score, day, q in ((1, "2026-01-01", None), (3, "2026-01-02", None), (4, "2026-01-04", None), (4, "2026-01-10", None),
+                                  (4, "2026-02-10", None), (1, "2026-05-01", first_q[1]), (3, "2026-05-02", None), (4, "2026-08-01", second_q[1])):
+                answer("replay", "base", score, day, **({"probe": q, "kind": "transfer"} if q else {}))
+            lived = store.load_topic("replay")["nodes"][0]
+            cmd_doctor(store, argparse.Namespace(repair=True))
+            rebuilt = store.load_topic("replay")["nodes"][0]
+            for part in ("fsrs", "state", "recall", "transfer", "last_production"):
+                check(rebuilt.get(part) == lived.get(part), f"doctor --repair rebuilds {part}", "learning_rules")
+            for extra_slug in ("rules", "replay", "stairs"):
+                store.state_path("topics", f"{extra_slug}.json").unlink()
+                store.state_path("receipts", f"{extra_slug}.jsonl").unlink()
 
             # ------------------------------------------------------------------
             # TASK-10: AnkiBridge (loopback guard, offline fallback, mock round-trip)
@@ -9715,7 +12521,7 @@ def cmd_selftest(_store: StateStore, args: argparse.Namespace) -> Dict[str, Any]
             topic_after = store.load_topic("consensus-raft")
             fleeting_ids = [
                 nd["id"] for nd in topic_after.get("nodes", [])
-                if (nd.get("obsidian") or {}).get("fleeting_path") and not (nd.get("obsidian") or {}).get("anki_card_id")
+                if (nd.get("obsidian") or {}).get("status") == "fleeting" and not (nd.get("obsidian") or {}).get("anki_card_id")
             ]
             check(all(f"consensus-raft:{fid}" not in added_nodeids for fid in fleeting_ids), "Fleeting drafts never pushed to Anki", "anki_sync")
             check(any(a == "storeMediaFile" for a, _ in mock_calls), "SVG attachment uploaded via storeMediaFile", "anki_sync")
@@ -9724,7 +12530,7 @@ def cmd_selftest(_store: StateStore, args: argparse.Namespace) -> Dict[str, Any]
             step6 = next(nd for nd in topic_after["nodes"] if nd["id"] == "step-6")
             card6 = int((step6.get("obsidian") or {}).get("anki_card_id") or 0)
             check(card6 > 0, "anki_card_id persisted in topic ledger", "anki_sync")
-            perm6_after = perm6_file.read_text(encoding="utf-8")
+            perm6_after = named_file.read_text(encoding="utf-8")
             check(f"anki_card_id: {card6}" in perm6_after, "anki_card_id dual-written to Obsidian YAML frontmatter", "anki_sync")
 
             # Simulate a mobile Anki review (ease=3 'Good') and pull it back
@@ -9736,7 +12542,7 @@ def cmd_selftest(_store: StateStore, args: argparse.Namespace) -> Dict[str, Any]
             check(len(anki_recs) == 1, "Anki review logged as source: 'anki' receipt", "anki_sync")
             step6_pulled = next(nd for nd in store.load_topic("consensus-raft")["nodes"] if nd["id"] == "step-6")
             check(int((step6_pulled.get("obsidian") or {}).get("last_anki_revlog_id") or 0) == rev_ms, "last_anki_revlog_id cursor advanced", "anki_sync")
-            check(f"sr-due: {step6_pulled['fsrs']['due']}" in perm6_file.read_text(encoding="utf-8"), "Obsidian sr-due updated from Anki review (3-way sync)", "anki_sync")
+            check(f"sr-due: {step6_pulled['fsrs']['due']}" in named_file.read_text(encoding="utf-8"), "Obsidian sr-due updated from Anki review (3-way sync)", "anki_sync")
             pull_again = AnkiBridge(rpc_transport=_mock_transport).sync(store, topic_filter="consensus-raft")
             check(len(pull_again.get("pulled") or []) == 0, "Re-sync is idempotent (no duplicate Anki receipts)", "anki_sync")
 
@@ -9836,198 +12642,6 @@ def cmd_selftest(_store: StateStore, args: argparse.Namespace) -> Dict[str, Any]
             check(en_res["ok"] is True and "elaboration_question" in en_res["updated_fields"], "cmd_edit_node updates non-schedule fields", "cli_extras")
 
             # ------------------------------------------------------------------
-            # 9b. Mastery rule end to end, doctor migration, Study Dock over real HTTP
-            # ------------------------------------------------------------------
-            mini_nodes = [
-                {
-                    "id": nid, "title": f"Mini {nid.upper()}", "kind": "concept", "edges": {"requires": reqs},
-                    "claim": f"SECRET-claim-{nid}", "probe": f"Why {nid}?", "rubric": [f"SECRET-rubric-{nid}"],
-                    "unconditional_truth": f"SECRET-truth-{nid}", "motivated_discovery": f"SECRET-story-{nid}",
-                }
-                for nid, reqs in (("aa", []), ("bb", ["aa"]))
-            ]
-            mini_file = tmp_root / "mini.json"
-            mini_file.write_text(json.dumps({"slug": "mini", "title": "Mini", "domain": "Test", "note_target": "04 - Permanent", "nodes": mini_nodes}), encoding="utf-8")
-            cmd_validate_dag(store, argparse.Namespace(file=str(mini_file), json=None, topic=None, allow_stem_overlap=True, dry_run=False, replace=False, extend=False))
-
-            def mini_node(nid: str) -> Dict[str, Any]:
-                return next(n for n in store.load_topic("mini")["nodes"] if n["id"] == nid)
-
-            def mini_new() -> List[str]:
-                res = cmd_next(store, argparse.Namespace(topic="mini", frontier_of=None, due=False, interleave=False))
-                return [q["node"] for q in res["unlocked_new"]]
-
-            def mini_grade(nid: str, score: int, day: str) -> None:
-                sealed = cmd_stash(store, argparse.Namespace(action="add", file=None, json=json.dumps({
-                    "topic": "mini", "node": nid, "production": f"Answer on {day}", "confidence": 2, "captured_at": f"{day}T10:00:00Z",
-                })))
-                cmd_receipt(store, argparse.Namespace(file=None, json=json.dumps({
-                    "sid": sealed["sid"], "stash_sha256": sealed["stash_sha256"], "score": score, "confidence": 4,
-                })))
-
-            def mini_synth() -> None:
-                cmd_synthesize(store, argparse.Namespace(topic="mini", all_nodes=False))
-
-            mini_perm = test_vault / "04 - Permanent" / "Mini AA.md"
-            mini_fleet = test_vault / "05 - Fleeting" / "mnemosyne" / "Mini" / "Mini AA.md"
-
-            mini_grade("aa", 1, "2026-10-10")
-            check(mini_new() == [], "Score 1 does not unlock the dependent", "mastery")
-            mini_grade("aa", 2, "2026-10-11")
-            check(mini_node("aa")["state"] == "learning" and mini_new() == [], "Score 1 then 2 stays learning and unlocks nothing", "mastery")
-            check(store.read_jsonl("receipts", "mini.jsonl")[-1]["confidence"] == 2, "Receipt keeps the confidence sealed with the answer", "mastery")
-            mini_synth()
-            check(mini_fleet.is_file() and not mini_perm.exists(), "Score 1 then 2 stays a fleeting note", "mastery")
-
-            # A ledger written before this rule: a node marked learned and permanent after scores 1 then 2
-            mini_fleet.write_text(mini_fleet.read_text(encoding="utf-8") + "\nMy own margin note.\n", encoding="utf-8")
-            legacy = store.load_topic("mini")
-            legacy["nodes"][0]["state"] = "review"
-            store.save_topic(legacy)
-            mini_synth()
-            check(mini_perm.is_file() and not mini_fleet.exists(), "Legacy state reproduces the unearned permanent note", "mastery")
-            doc_plain = cmd_doctor(store, argparse.Namespace(repair=False))
-            check(any("'aa'" in i and "'mini'" in i for i in doc_plain["issues"]), "doctor reports the unearned node", "mastery")
-            cmd_doctor(store, argparse.Namespace(repair=True))
-            check(mini_node("aa")["state"] == "learning", "doctor --repair returns the node to learning", "mastery")
-            mini_synth()
-            check(mini_fleet.is_file() and not mini_perm.exists(), "Unearned note moves back to fleeting without a duplicate", "mastery")
-            check("My own margin note." in mini_fleet.read_text(encoding="utf-8"), "The user's own prose survives the move back", "mastery")
-            check(not any("'mini'" in i for i in cmd_doctor(store, argparse.Namespace(repair=False))["issues"]), "doctor is clean after the repair", "mastery")
-
-            MnemosyneStudyDockHandler.store = store
-            dock = http.server.HTTPServer(("127.0.0.1", 0), MnemosyneStudyDockHandler)
-            dock_port = dock.server_address[1]
-
-            def dock_req(method: str, path: str, body: Any = None, **headers: str) -> Tuple[int, str, Any]:
-                conn = http.client.HTTPConnection("127.0.0.1", dock_port, timeout=5)
-                hdrs = {k.replace("_", "-"): v for k, v in headers.items()}
-                if body is not None:
-                    hdrs.setdefault("Content-Type", "application/json")
-                conn.request(method, path, body=json.dumps(body) if body is not None else None, headers=hdrs)
-                dock.handle_request()  # one request at a time, so no server thread is needed
-                resp = conn.getresponse()
-                out = (resp.status, resp.read().decode("utf-8"), resp.headers)
-                conn.close()
-                return out
-
-            try:
-                own = f"http://127.0.0.1:{dock_port}"
-                answer = {"topic": "mini", "node": "aa", "production": "Dock answer", "confidence": 3}
-                stash_before = store.read_jsonl("stash.jsonl")
-                for label, hdrs in (
-                    ("foreign Origin", {"Origin": "https://evil.example"}),
-                    ("null Origin", {"Origin": "null"}),
-                    ("another local port", {"Origin": "http://127.0.0.1:1"}),
-                    ("cross-site fetch", {"Sec_Fetch_Site": "cross-site"}),
-                    ("rebound Host", {"Host": f"evil.example:{dock_port}"}),
-                ):
-                    check(dock_req("POST", "/api/stash", answer, **hdrs)[0] == 403, f"Dock refuses a write from {label}", "dock_http")
-                    check(dock_req("GET", "/api/topic?slug=mini", **hdrs)[0] == 403, f"Dock refuses a read from {label}", "dock_http")
-                check(dock_req("GET", "/", Host="evil.example")[0] == 403, "Dock page refuses a foreign Host", "dock_http")
-                check(dock_req("POST", "/api/stash", answer, Content_Type="text/plain")[0] == 415, "Dock refuses a form-style content type", "dock_http")
-                check(dock_req("OPTIONS", "/api/stash", Origin="https://evil.example")[0] >= 400, "Dock grants no CORS preflight", "dock_http")
-                check(store.read_jsonl("stash.jsonl") == stash_before, "Refused requests change nothing", "dock_http")
-
-                st, page, page_h = dock_req("GET", "/")
-                check(st == 200 and page_h["X-Frame-Options"] == "DENY" and page_h["Access-Control-Allow-Origin"] is None, "Dock page is served unframeable and without CORS", "dock_http")
-                check(page.index('id="probeStem"') < page.index('id="unconditionalTruth"'), "The question comes before the answer", "dock_http")
-                check('conf-btn selected' not in page and "let selectedConfidence = null" in page, "No confidence is preselected", "dock_http")
-
-                # aa came due after its score-2 answer; bb is locked and was never answered
-                os.environ["MNEMOSYNE_TODAY"] = "2026-10-30"
-                for path in ("/api/topics", "/api/topic?slug=mini", "/api/next?slug=mini", "/api/node?topic=mini&node=aa", "/api/node?topic=mini&node=bb"):
-                    st, text, _ = dock_req("GET", path)
-                    check(st == 200 and "SECRET" not in text, f"{path} does not reveal an ungraded answer", "dock_http")
-                check(dock_req("POST", "/api/stash", {**answer, "confidence": None}, Origin=own)[0] == 400, "Dock requires a confidence", "dock_http")
-                st, text, _ = dock_req("POST", "/api/stash", answer, Origin=own, Sec_Fetch_Site="same-origin")
-                check(st == 200 and "SECRET" not in text, "The dock's own page can seal an answer, and the reply reveals nothing", "dock_http")
-                check(dock_req("POST", "/api/stash", answer, Origin=own)[0] == 400, "A second answer waits for the first one's grade", "dock_http")
-                st, text, _ = dock_req("GET", "/api/node?topic=mini&node=aa")
-                check(json.loads(text)["node"]["is_pending"] and "SECRET" not in text, "A sealed answer keeps the node closed", "dock_http")
-                check("SECRET" not in dock_req("GET", "/api/stash")[1], "/api/stash lists no claims or rubrics", "dock_http")
-                check(json.loads(dock_req("GET", "/api/next?slug=mini")[1])["node"] is None, "Next skips a node that waits for its grade", "dock_http")
-
-                sealed_dock = store.read_jsonl("stash.jsonl")[-1]
-                check(sealed_dock["rubric"] == ["SECRET-rubric-aa"] and sealed_dock["event_kind"] == "review", "Rubric and kind are filled in from the ledger", "dock_http")
-                cmd_receipt(store, argparse.Namespace(file=None, json=json.dumps({
-                    "sid": sealed_dock["sid"], "stash_sha256": sealed_dock["stash_sha256"], "score": 3,
-                })))
-                view_aa = json.loads(dock_req("GET", "/api/node?topic=mini&node=aa")[1])["node"]
-                check(view_aa["status"] == "learned" and view_aa["answer"]["unconditional_truth"] == "SECRET-truth-aa", "The answer opens once graded", "dock_http")
-                check(dock_req("POST", "/api/stash", answer, Origin=own)[0] == 400, "No new answer while the solution is on screen", "dock_http")
-                check(mini_new() == ["bb"], "A blind score of 3 unlocks the dependent", "mastery")
-            finally:
-                dock.server_close()
-                os.environ["MNEMOSYNE_TODAY"] = "2026-10-18"
-
-            # ------------------------------------------------------------------
-            # 9c. The same ledger in a database
-            # ------------------------------------------------------------------
-            copy_url = f"sqlite://{tmp_root}/copy.db"
-            back_dir = tmp_root / "copied-back"
-            cmd_storage(store, flags(action="copy", source=None, target=copy_url))
-            check((tmp_root / "copy.db").stat().st_mode & 0o077 == 0, "A SQLite ledger is private to its owner", "storage")
-            check_raises(lambda: cmd_storage(store, flags(action="copy", source=None, target=copy_url)), ValidationError, 1, "Copying onto a ledger that holds data is refused", "storage")
-            in_db = StateStore(gate, lock_timeout_s=0.1, database_url=copy_url)
-            cmd_storage(in_db, flags(action="copy", source=None, target=str(back_dir)))
-            back = StateStore(VaultGate(vault_override=test_vault, state_override=back_dir))
-            for name in store.ledger.names():
-                read = "read_log" if name.endswith(".jsonl") else "read_doc"
-                original = getattr(store.ledger, read)(name)
-                check(getattr(in_db.ledger, read)(name) == original == getattr(back.ledger, read)(name), f"{name} survives the trip through a database", "storage")
-            for cmd_fn, cmd_args in ((cmd_status, flags(topic=None)), (cmd_next, flags(topic=None, frontier_of=None, due=False, interleave=True)), (cmd_retention, flags(topic=None))):
-                want, got = (dict(cmd_fn(st, cmd_args), storage=None, state_dir=None) for st in (store, in_db))
-                check(want == got, f"{cmd_fn.__name__} answers the same from a database", "storage")
-
-            check(cmd_status(in_db, flags(topic="mini"))["topic"] == store.load_topic("mini"), "status --topic returns the topic's nodes", "storage")
-
-            other = StateStore(gate, database_url=copy_url, workspace="someone-else")
-            check(other.list_topic_slugs() == [] and other.read_jsonl("stash.jsonl") == [], "Workspaces do not see each other", "storage")
-            before = in_db.read_jsonl("receipts", "mini.jsonl")
-            try:
-                with in_db.lock():
-                    in_db.append_jsonl({"sid": "half-done"}, "receipts", "mini.jsonl")
-                    in_db.write_json({"broken": True}, "topics", "mini.json")
-                    raise ValidationError("interrupted")
-            except ValidationError:
-                pass
-            check(in_db.read_jsonl("receipts", "mini.jsonl") == before and in_db.load_topic("mini")["title"] == "Mini", "An interrupted command leaves the database unchanged", "storage")
-            second = StateStore(gate, lock_timeout_s=0.1, database_url=copy_url)
-            with in_db.lock():
-                with in_db.lock():
-                    pass
-                check_raises(lambda: second.lock().__enter__(), ConcurrencyOrCorruptionError, 3, "A second process waits for the database lock, then gives up cleanly", "storage")
-            second.append_jsonl({"sid": "later"}, "stash.jsonl")
-            check(in_db.read_jsonl("stash.jsonl")[-1] == {"sid": "later"}, "The lock is released afterwards", "storage")
-            # The reminder shown when a session opens
-            as_files = flags(vault=str(test_vault), state_dir=str(back_dir))
-            os.environ["MNEMOSYNE_TODAY"] = "2099-01-01"
-            due_total = cmd_status(back, flags(topic=None))["totals"]["due"]
-            (back_dir / "topics" / "torn.json").write_text("{torn", encoding="utf-8")
-            untouched = {p: p.read_bytes() for p in back_dir.rglob("*") if p.is_file()}
-            reminder = session_reminder(as_files)
-            check(due_total > 0 and f"{due_total} reviews due (" in reminder and "1 topic could not be read" in reminder, "The session reminder counts the same reviews as status", "session")
-            check({p: p.read_bytes() for p in back_dir.rglob("*") if p.is_file()} == untouched, "The session reminder changes nothing", "session")
-            check("saved answer" in session_reminder(flags(vault=str(test_vault), database=copy_url)), "Ungraded answers are mentioned, also from a database", "session")
-            back.write_json({"settings": {"ambient": "off"}}, "learner-model.json")
-            check(session_reminder(as_files) == "", "settings.ambient=off silences the session reminder", "session")
-            check(session_reminder(flags(vault=str(own_vault))) == "", "No reminder when nothing is waiting", "session")
-            check("could not read" in session_reminder(flags(vault=str(own_vault), database="oracle://x/y")), "An unusable database is reported, not hidden", "session")
-            hook_text = (gate.repo_root / "hooks" / "session-start.sh").read_text(encoding="utf-8")
-            for hook_cmd in re.findall(r'mnemosyne\.py" ([a-z][a-z-]*)', hook_text) or [""]:
-                try:
-                    build_arg_parser().parse_args([hook_cmd])
-                    known = True
-                except SystemExit:
-                    known = False
-                check(known, f"The hook's engine command {hook_cmd!r} exists", "session")
-
-            os.environ["MNEMOSYNE_TODAY"] = "2026-10-18"
-            for st_open in (in_db, other, second):
-                st_open.ledger.close()
-
-            # ------------------------------------------------------------------
             # 10. Gold Calibration Set & Latency Gate (< 150ms per command)
             # ------------------------------------------------------------------
             gold_file = gate.repo_root / "gold" / "assessor-gold.jsonl"
@@ -10069,12 +12683,9 @@ def cmd_selftest(_store: StateStore, args: argparse.Namespace) -> Dict[str, Any]
             cmd_next(store, argparse.Namespace(topic="consensus-raft", frontier_of=None, due=False, interleave=True))
             cmd_sync_sr(store, argparse.Namespace(topic="consensus-raft"))
             op_ms = (time.monotonic() - t_op0) * 1000.0
-            check(op_ms < 150.0 or db_ledger is not None, f"Core CLI status+next+sync-sr latency {op_ms:.2f}ms < 150ms", "latency")
+            check(op_ms < 150.0, f"Core CLI status+next+sync-sr latency {op_ms:.2f}ms < 150ms", "latency")
 
     finally:
-        if db_ledger is not None:
-            db_ledger.erase_workspace()
-            db_ledger.close()
         if old_today is None:
             os.environ.pop("MNEMOSYNE_TODAY", None)
         else:
@@ -10085,7 +12696,7 @@ def cmd_selftest(_store: StateStore, args: argparse.Namespace) -> Dict[str, Any]
             os.environ["MNEMOSYNE_ANKI_AUTO"] = old_anki_auto
 
     elapsed_s = time.monotonic() - t_start
-    check(elapsed_s < 5.0 or db_ledger is not None, f"Entire selftest completed in {elapsed_s:.3f}s (< 5.0s gate)", "latency")
+    check(elapsed_s < 5.0, f"Entire selftest completed in {elapsed_s:.3f}s (< 5.0s gate)", "latency")
     check(assertions >= 350, f"Total assertions {assertions} >= 350 minimum gate", "core")
 
     return {
@@ -10108,21 +12719,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--vault", dest="vault", default=None, help="Override Obsidian Vault root path")
     parser.add_argument("--state-dir", dest="state_dir", default=None, help="Override state ledger directory")
-    parser.add_argument("--database", dest="database", default=None, help="Keep the ledger in this database: sqlite:///path or postgresql://host/db ('files' for none)")
-    parser.add_argument("--workspace", dest="workspace", default=None, help="Learner's workspace inside a database (default: default)")
 
     sub = parser.add_subparsers(dest="command", required=True)
-
-    # config / storage
-    p_cf = sub.add_parser("config", help="Show or change where notes and study data are kept")
-    p_cf.add_argument("action", nargs="?", default="show", choices=("show", "set", "unset"))
-    p_cf.add_argument("key", nargs="?", default=None, help="vault, database or workspace")
-    p_cf.add_argument("value", nargs="?", default=None)
-
-    p_st = sub.add_parser("storage", help="Inspect the ledger's storage, or copy the ledger to another one")
-    p_st.add_argument("action", nargs="?", default="status", choices=("status", "copy"))
-    p_st.add_argument("--from", dest="source", default=None, help="Database URL, ledger folder, or 'files' (default: the ledger in use)")
-    p_st.add_argument("--to", dest="target", default=None, help="Database URL, ledger folder, or 'files' (default: the ledger in use)")
 
     # init
     sub.add_parser("init", help="Initialize Vault directories and state ledger")
@@ -10168,7 +12766,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_un.add_argument("pos_node", nargs="?", default=None, help="Node ID")
     p_un.add_argument("--topic", "-t", default=None, help="Topic slug")
     p_un.add_argument("--node", "-n", default=None, help="Node ID")
-    p_un.add_argument("--force", action="store_true", help="Force unlock even if prerequisites are not learned yet")
+    p_un.add_argument("--force", action="store_true", help="Force unlock even if prerequisites are uncredited")
 
     # stash
     p_sh = sub.add_parser("stash", help="Manage ungraded learner production stash and zero-context assessor exports")
@@ -10219,6 +12817,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_sy = sub.add_parser("synthesize", help="Compile verified Zettelkasten notes and Topic MoCs with OCC")
     p_sy.add_argument("--topic", "-t", default=None, help="Filter by topic slug")
     p_sy.add_argument("--no-anki", dest="no_anki", action="store_true", help="Skip the automatic sync-anki post-pass")
+    p_sy.add_argument("--all", action="store_true", help="All topics, which is also the default without --topic")
     p_sy.add_argument("--all-nodes", dest="all_nodes", action="store_true", help="Compile all nodes including uncredited ones")
 
     # inbox
@@ -10265,7 +12864,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     # canvas
     p_cv = sub.add_parser("canvas", help="Compile Obsidian-native .canvas knowledge graph files")
     p_cv.add_argument("--topic", "-t", default=None, help="Filter by topic slug")
-    p_cv.add_argument("--dest", default="04 - Permanent/Visualizations/Canvases", help="Vault destination folder")
+    p_cv.add_argument("--dest", default=None, help="Another vault folder (default: the folder of the topic)")
     p_cv.add_argument("--global", dest="global_model", action="store_true", help="Compile unified World Model canvas")
     p_cv.add_argument("--all", action="store_true", help="Compile all topic canvases and World Model canvas")
 
@@ -10303,17 +12902,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_dy = sub.add_parser("decay", help="Project memory retrievability decay ahead by N days")
     p_dy.add_argument("--days", type=int, default=7)
 
-    sub.add_parser("session-start", help="Print a reminder of due reviews as plain text, or nothing (used by the SessionStart hook)")
-
     # selftest
-    sub.add_parser("selftest", help="Run >= 350 isolated self-test assertions in a temporary folder; with --database, in a temporary workspace there")
+    sub.add_parser("selftest", help="Run >= 350 isolated self-test assertions in TemporaryDirectory")
 
     return parser
 
 
 COMMAND_DISPATCH: Dict[str, Callable[[StateStore, argparse.Namespace], Any]] = {
     "init": cmd_init,
-    "storage": cmd_storage,
     "validate-dag": cmd_validate_dag,
     "add-topic": cmd_validate_dag,
     "status": cmd_status,
@@ -10353,9 +12949,6 @@ COMMAND_DISPATCH: Dict[str, Callable[[StateStore, argparse.Namespace], Any]] = {
 }
 
 
-VAULTLESS_COMMANDS: Tuple[str, ...] = ("selftest", "verify-expr", "calibrate", "assessor-audit", "gold")
-
-
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_arg_parser()
     try:
@@ -10365,25 +12958,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0 if code == 0 else int(ExitCode.VALIDATION_ERROR)
 
     try:
-        if args.command == "config":
-            print(json.dumps(cmd_config(args), indent=2, ensure_ascii=False))
-            return int(ExitCode.OK)
-
-        if args.command == "session-start":
-            reminder = session_reminder(args)
-            if reminder:
-                print(reminder)
-            return int(ExitCode.OK)
-
-        if args.command in VAULTLESS_COMMANDS:
-            # These need no vault, and selftest must never touch a real one: give them a throwaway
+        if args.command == "selftest":
+            # Never touch real Vault during selftest; pass a dummy tempdir gate
             with tempfile.TemporaryDirectory(prefix="mnemosyne_boot_") as boot_tmp:
-                boot_store = StateStore(VaultGate(vault_override=boot_tmp, state_override=boot_tmp))
-                res = COMMAND_DISPATCH[args.command](boot_store, args)
+                boot_gate = VaultGate(vault_override=boot_tmp, state_override=boot_tmp)
+                boot_store = StateStore(boot_gate)
+                res = cmd_selftest(boot_store, args)
             print(json.dumps(res, indent=2, ensure_ascii=False))
             return int(ExitCode.OK)
 
-        store = open_store(args)
+        gate = VaultGate(vault_override=args.vault, state_override=args.state_dir)
+        store = StateStore(gate)
         handler = COMMAND_DISPATCH.get(args.command)
         if handler is None:
             raise ValidationError(f"Unknown command {args.command!r}.")
