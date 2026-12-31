@@ -28,6 +28,7 @@ import math
 import operator
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 import sys
 import tempfile
@@ -150,6 +151,49 @@ def call(method: str, url: str, body: Any = None, headers: Optional[Dict[str, st
         raise Trouble(f"{where} could not be reached: {getattr(exc, 'reason', exc)}") from None
     except ValueError:
         raise Trouble(f"{where} did not answer in the expected form.") from None
+
+
+def local_models(url: str = "") -> Dict[str, Any]:
+    """What ollama on this computer has, for the page: whether it runs, and which models can compare texts."""
+    url = (url or KINDS["ollama"]["url"]).rstrip("/")
+    out: Dict[str, Any] = {"installed": bool(shutil.which("ollama")), "running": False, "models": []}
+    if providers.check_url(url) or urllib.parse.urlsplit(url).hostname not in providers.LOOPBACK:
+        return out
+    try:
+        found = providers.fetch(f"{url}/api/tags", timeout=2)["models"]
+        out["running"] = True
+        out["models"] = [{"name": m["name"], "size": m.get("size", 0)} for m in found if "embedding" in (m.get("capabilities") or [])]
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return out
+
+
+def pull(model: str, url: str = "", tell: Callable[[str], None] = lambda line: print(line, flush=True)) -> Dict[str, Any]:
+    """Downloads a model into ollama, and says how far it is."""
+    url = (url or KINDS["ollama"]["url"]).rstrip("/")
+    if urllib.parse.urlsplit(url).hostname not in providers.LOOPBACK or providers.check_url(url):
+        raise Trouble("Models are only downloaded into the ollama on this computer.")
+    request = urllib.request.Request(f"{url}/api/pull", json.dumps({"model": model, "stream": True}).encode("utf-8"),
+                                     {"Content-Type": "application/json"}, method="POST")
+    shown = -1
+    try:
+        with urllib.request.build_opener(providers.NoRedirect(), urllib.request.ProxyHandler({})).open(request, timeout=TIMEOUT_S) as response:
+            for line in response:
+                said = json.loads(line)
+                if said.get("error"):
+                    raise Trouble(f"ollama could not download it: {said['error']}")
+                total, done = said.get("total") or 0, said.get("completed") or 0
+                # A model is several files. Only the large one is worth a percentage
+                if total > 10_000_000 and int(100 * done / total) != shown:
+                    shown = int(100 * done / total)
+                    tell(json.dumps({"done": done, "total": total}))
+                if said.get("status") == "success":
+                    return {"ok": True, "pulled": model}
+    except (urllib.error.URLError, OSError) as exc:
+        raise Trouble(f"ollama could not be reached: {getattr(exc, 'reason', exc)}") from None
+    except ValueError:
+        raise Trouble("ollama did not answer in the expected form.") from None
+    raise Trouble("The download stopped before it was finished. Start it again to go on.")
 
 
 class Embedder:
@@ -608,7 +652,7 @@ def near_ideas() -> Dict[str, List[str]]:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Search by meaning over your notes and ideas")
-    parser.add_argument("command", choices=("status", "on", "off", "work", "find", "query"))
+    parser.add_argument("command", choices=("status", "on", "off", "work", "find", "query", "pull"))
     parser.add_argument("text", nargs="?", help="what to find, or - to read the choice as JSON")
     for name in ("kind", "url", "model", "store"):
         parser.add_argument(f"--{name}")
@@ -626,6 +670,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             out = {"ok": True, **turn_off()}
         elif args.command == "work":
             out = work()
+        elif args.command == "pull":
+            asked = json.load(sys.stdin) if args.text == "-" else {"model": args.text, "url": args.url}
+            out = pull(str(asked.get("model") or KINDS["ollama"]["model"]), str(asked.get("url") or ""))
         elif args.command == "query":
             out = {"ok": True, "found": query(json.load(sys.stdin)["ask"])}
         else:

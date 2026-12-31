@@ -7,7 +7,7 @@ learner tries in a lesson, and grades every answer as soon as it is committed.
     python3 scripts/dock.py --selftest
 
 The engine (`mnemosyne.py`) never starts other programs, so all of this lives here. Which AI is asked
-is chosen in the page (menu, AI); `providers.py` knows how to ask each one. Without a choice it is the
+is chosen in the page (menu, AI teacher); `providers.py` knows how to ask each one. Without a choice it is the
 `claude` command that is already installed and signed in. Each answer is graded blind: the AI gets
 the zero-context envelope and the assessor's rules, no tools and no conversation. The teacher never
 sees that envelope, and the grader never sees the lesson.
@@ -36,6 +36,7 @@ from providers import NoAnswer  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 MEANING = ROOT / "scripts" / "meaning.py"
+PROVIDERS = ROOT / "scripts" / "providers.py"
 LOOK_AGAIN_S = 600.0     # how often the index looks for notes that changed
 MOST_KNOWN = 8           # learned ideas that go along with a question
 BUILD_ON = """
@@ -317,7 +318,7 @@ class Errand:
     """meaning.py as its own program: the index work can take minutes, and the page must not wait for it."""
 
     def __init__(self, desk: str, command: str, asked: Any = None, patience: float = 3600,
-                 gate: Optional[Any] = None) -> None:
+                 gate: Optional[Any] = None, program: Path = MEANING) -> None:
         self.patience = patience
         # Appending: the program and the dock share the place in the file, and reading must not move its writing
         self.files = {name: tempfile.TemporaryFile("a+b", dir=desk) for name in ("ask", "out", "err")}
@@ -325,7 +326,7 @@ class Errand:
             self.files["ask"].write(json.dumps(asked).encode("utf-8"))  # keys go this way, never as arguments
             self.files["ask"].seek(0)
         self.since = time.monotonic()
-        argv = [sys.executable, str(MEANING), command] + (["-"] if command == "on" else [])
+        argv = [sys.executable, str(program), command] + (["-"] if command in ("on", "pull") else [])
         env = dict(os.environ)
         if gate is not None and gate.given:  # this dock was started for folders that the config does not name
             env["MNEMOSYNE_VAULT_PATH"] = str(gate.vault_root)
@@ -348,10 +349,10 @@ class Errand:
     def result(self) -> Dict[str, Any]:
         try:
             if self.run.poll() is None:
-                raise NoAnswer("Search by meaning took too long.")
+                raise NoAnswer("It took too long.")
             said = self.said()
             if not said.get("ok"):
-                raise NoAnswer(said.get("error") or "Search by meaning stopped unexpectedly.")
+                raise NoAnswer(said.get("error") or "It stopped unexpectedly.")
             return said
         finally:
             self.close()
@@ -367,6 +368,122 @@ class Errand:
             f.close()
 
 
+# What the folder window of the desktop is asked for
+WINDOWS = {
+    "notes": "Choose your notes folder",
+    "inside": "Choose where the Mnemosyne folder goes",
+    "data": "Choose a folder for your progress data",
+    "private": "Choose a folder that Mnemosyne must never open",
+    "database": "Choose where the database file goes",
+}
+
+
+class Picker:
+    """The folder window of the desktop. It is its own program: the page asks until it was answered."""
+
+    def __init__(self, desk: str) -> None:
+        self.desk = desk
+        self.count = 0
+        self.job: Optional[Any] = None  # (program, what it prints)
+        self.program: Optional[str] = None
+
+    def window(self) -> Optional[str]:
+        """The program that shows the window, or None where there is no desktop to show it on."""
+        if self.program:
+            return self.program
+        if not (os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY")):
+            return None
+        return shutil.which("zenity") or shutil.which("kdialog")
+
+    def open(self, what: str, at: str) -> Dict[str, Any]:
+        program = self.window()
+        if not program or what not in WINDOWS:
+            raise NoAnswer("There is no folder window on this computer.")
+        self.close()  # a window that was left open is replaced
+        here = Path(at).expanduser() if at.strip() else Path.home()
+        here = here if here.is_absolute() and (here.is_dir() or what == "database") else Path.home()
+        if what == "database" and here.is_dir():
+            here = here / "mnemosyne.db"
+        start = str(here) if what == "database" else f"{str(here).rstrip('/')}/"
+        if Path(program).name == "kdialog":
+            argv = [program, "--title", WINDOWS[what], "--getsavefilename" if what == "database" else "--getexistingdirectory", start]
+        else:
+            kind = "--save" if what == "database" else "--directory"
+            argv = [program, "--file-selection", kind, f"--title={WINDOWS[what]}", f"--filename={start}"]
+        out = tempfile.TemporaryFile("a+b", dir=self.desk)
+        try:
+            run = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.DEVNULL, start_new_session=True)
+        except OSError as exc:
+            out.close()
+            raise NoAnswer(f"The folder window could not be opened: {exc.strerror or exc}") from None
+        self.count += 1
+        self.job = (run, out)
+        return {"id": self.count}
+
+    def chosen(self, number: int) -> Dict[str, Any]:
+        if number != self.count or not self.job:
+            return {"done": True, "cancelled": True}
+        run, out = self.job
+        if run.poll() is None:
+            return {"done": False}
+        out.seek(0)
+        path = out.read().decode("utf-8", errors="replace").rstrip("\n")
+        code = run.returncode
+        self.close()
+        if code == 0 and path:
+            return {"done": True, "path": path}
+        if code == 1:
+            return {"done": True, "cancelled": True}
+        return {"done": True, "failed": "The folder window stopped. Try again, or type the folder."}
+
+    def close(self) -> None:
+        if not self.job:
+            return
+        run, out = self.job
+        self.job = None
+        if run.poll() is None:
+            try:
+                os.killpg(run.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            run.wait()
+        out.close()
+
+
+class Models:
+    """The list of models that an AI offers. Some lists come over the network, so it is its own program."""
+
+    def __init__(self, desk: str) -> None:
+        self.desk = desk
+        self.count = 0
+        self.job: Optional[Errand] = None
+        self.said: Dict[str, Any] = {}
+
+    def ask(self, choice: Dict[str, Any]) -> Dict[str, Any]:
+        self.close()
+        self.count += 1
+        self.said = {"done": False}
+        asked = {k: str(choice.get(k) or "").strip() for k in ("provider", "url", "key")}
+        self.job = Errand(self.desk, "models", asked, patience=40, program=PROVIDERS)
+        return {"id": self.count}
+
+    def found(self, number: int) -> Dict[str, Any]:
+        if number != self.count:
+            return {"done": True, "failed": "Another list was asked for after this one."}
+        if self.job and self.job.over():
+            job, self.job = self.job, None
+            try:
+                self.said = {"done": True, "models": job.result()["models"]}
+            except NoAnswer as exc:
+                self.said = {"done": True, "failed": str(exc)}
+        return self.said
+
+    def close(self) -> None:
+        if self.job:
+            self.job.close()
+            self.job = None
+
+
 class Meaning:
     """Search by meaning in the dock: off until turned on, and then kept up to date in the background."""
 
@@ -380,14 +497,51 @@ class Meaning:
         self.again_at = 0.0
         self.problem = ""
         self.tick = 0
+        self.download: Optional[Errand] = None  # a model on its way into ollama
+        self.pulled: Dict[str, Any] = {}
 
     @property
     def on(self) -> bool:
         return meaning.is_on()
 
-    def state(self) -> Dict[str, Any]:
+    def state(self, url: str = "") -> Dict[str, Any]:
+        """`url` is an ollama address that is typed in the page and not saved yet."""
         said = self.work.said() if self.work else {}
-        return {**meaning.describe(), "working": bool(self.work), "read": said.get("read"), "of": said.get("of"), "problem": self.problem}
+        now = meaning.describe()
+        self._collect()
+        if self.download:
+            self.pulled.update({k: v for k, v in self.download.said().items() if k in ("done", "total")})
+        return {**now, "working": bool(self.work), "read": said.get("read"), "of": said.get("of"), "problem": self.problem,
+                "local": meaning.local_models(url or (now["url"] if now["kind"] == "ollama" else "")), "download": self.pulled or None}
+
+    def pull(self, model: str, url: str = "") -> Dict[str, Any]:
+        """Downloads a model. It goes on when the dialog is closed."""
+        model = model.strip()
+        if not model or model.startswith("-"):
+            raise ValueError("Say which model to download.")
+        self._collect()
+        if not self.download:
+            self.pulled = {"model": model, "running": True}
+            self.download = Errand(self.desk, "pull", {"model": model, "url": url}, patience=4 * 3600)
+        return {"model": self.pulled["model"]}
+
+    def stop_pull(self) -> None:
+        """ollama keeps what it has, and goes on from there the next time."""
+        if self.download:
+            self.download.close()
+            self.download = None
+        self.pulled = {}
+
+    def _collect(self) -> None:
+        if not self.download or not self.download.over():
+            return
+        job, self.download = self.download, None
+        try:
+            job.result()
+            self.pulled = {}
+        except NoAnswer as exc:
+            self.pulled = {"model": self.pulled.get("model"), "failed": str(exc)}
+        self.tick += 1
 
     def change(self, asked: Dict[str, Any]) -> Dict[str, Any]:
         """Turns it on with these settings, or off."""
@@ -408,6 +562,7 @@ class Meaning:
         return self.changed if number == self.changes else {"done": True, "failed": "Another choice came after this one."}
 
     def step(self, store: Any) -> None:
+        self._collect()
         if self.change_of:
             if not self.change_of.over():
                 return
@@ -442,7 +597,7 @@ class Meaning:
         return meaning.near_ideas()
 
     def close(self) -> None:
-        for job in (self.change_of, self.work):
+        for job in (self.change_of, self.work, self.download):
             if job:
                 job.close()
 
@@ -832,6 +987,8 @@ class Grader:
         self.rules = grading_rules()
         self.teacher = Teacher(ai, self.desk.name)
         self.meaning = Meaning(self.desk.name)
+        self.picker = Picker(self.desk.name)
+        self.models = Models(self.desk.name)
         self.planner = Planner(ai, self.desk.name, self.meaning)
 
     @property
@@ -850,6 +1007,8 @@ class Grader:
                 "model": "" if ai.model == kind.model_default else ai.model, "model_default": kind.model_default,
                 "url": ai.url if api else "", "has_key": bool(api and ai.key),
                 "found": api or ai.missing() is None,
+                "needs_key": api and key != "ollama", "needs_url": key == "openai-api",
+                "own_url": api and key != "ollama" and ai.url != kind.url_default,
             })
         return {"current": self.ai.id, "name": self.ai.name, "title": self.ai.title, "model": self.ai.model,
                 "why": self.ai.missing(), "choices": choices}
@@ -1216,6 +1375,7 @@ def selftest() -> int:
         broken.close()
         done += check_providers(Path(tmp), store)
         done += check_meaning(Path(tmp))
+        done += check_settings(Path(tmp))
     print(json.dumps({"ok": True, "checks": done}))
     return 0
 
@@ -1327,6 +1487,91 @@ def check_meaning(tmp: Path) -> int:
     return done
 
 
+def check_settings(tmp: Path) -> int:
+    """The folder window, the lists of models and the download, with stand-ins for all three."""
+    done = 0
+
+    def check(ok: bool, what: str) -> None:
+        nonlocal done
+        if not ok:
+            raise AssertionError(what)
+        done += 1
+
+    def wait(ask: Any) -> Any:
+        for _ in range(600):
+            told = ask()
+            if told.get("done"):
+                return told
+            time.sleep(0.02)
+        raise AssertionError("no answer")
+
+    desk = tmp / "settings"
+    desk.mkdir()
+    window = desk / "zenity"
+    window.write_text(f"#!{sys.executable}\nimport sys\nprint(sys.argv[-1].split('=', 1)[1]) if 'Choose your' in sys.argv[-2] else sys.exit(1)\n", encoding="utf-8")
+    window.chmod(0o755)
+    picker = Picker(str(desk))
+    picker.program = str(window)
+    said = wait(lambda number=picker.open("notes", str(desk))["id"]: picker.chosen(number))
+    check(said["path"] == f"{desk}/", f"the folder of the window comes back: {said}")
+    check(wait(lambda number=picker.open("data", str(desk))["id"]: picker.chosen(number)) == {"done": True, "cancelled": True}, "a closed window changes nothing")
+    for what, ok in (("nonsense", False), ("inside", True)):
+        try:
+            picker.open(what, "/no/such/folder")
+            check(ok, what)
+        except NoAnswer:
+            check(not ok, what)
+    picker.close()
+    saved = {k: os.environ.pop(k) for k in ("CODEX_HOME", "ANTHROPIC_API_KEY") if k in os.environ}
+    try:
+        os.environ["CODEX_HOME"] = str(desk)
+        (desk / "models_cache.json").write_text(json.dumps({"models": [
+            {"slug": "b", "display_name": "B", "visibility": "list", "priority": 2},
+            {"slug": "hidden", "visibility": "hide"}, {"slug": "a", "visibility": "list", "priority": 1}]}), encoding="utf-8")
+        check(providers.models("codex") == [("a", "a"), ("b", "B")], "codex offers what it last listed")
+        check(providers.models("claude")[0] == ("sonnet", "Sonnet"), "claude has its own names")
+        listing = Models(str(desk))
+        told = wait(lambda number=listing.ask({"provider": "claude-api"})["id"]: listing.found(number))
+        check("API key" in told["failed"], f"an API without a key says so: {told}")
+        check(wait(lambda number=listing.ask({"provider": "codex"})["id"]: listing.found(number))["models"][0]["id"] == "a", "the list is read in its own program")
+        listing.close()
+        for url in ("https://elsewhere.example", "http://10.0.0.1:11434"):
+            try:
+                meaning.pull("bge-m3", url)
+                check(False, url)
+            except meaning.Trouble:
+                check(True, url)
+    finally:
+        os.environ.pop("CODEX_HOME", None)
+        os.environ.update(saved)
+    home = tmp / "place"
+    (home / "Vault/.obsidian").mkdir(parents=True)
+    (home / "Vault/Areas/Mnemosyne").mkdir(parents=True)
+    (home / "Vault/Diary").mkdir()
+    (home / "Plain").mkdir()
+    keep = {k: os.environ.pop(k, None) for k in ("MNEMOSYNE_CONFIG_DIR", "MNEMOSYNE_VAULT_PATH", "MNEMOSYNE_STATE_DIR", "MNEMOSYNE_DATABASE_URL")}
+    try:
+        os.environ["MNEMOSYNE_CONFIG_DIR"] = str(home / "config")
+        engine.Places.write({"notes": str(home / "Plain"), "private": ["Diary"]})
+        store = engine.StateStore(engine.VaultGate())
+        for chosen in ("Vault/Areas", "Vault/Areas/Mnemosyne"):
+            place = engine.place_for(store, str(home / chosen))
+            check((place["notes"], place["main"], place["vault"]) == (str(home / "Vault"), "Areas", "Vault"), f"the vault around {chosen} is the notes folder")
+        check(engine.place_for(store, str(home / "Plain"))["main"] == "", "without a vault the chosen folder holds the notes")
+        for bad in ("Vault/Diary", "Vault/.obsidian", "missing"):
+            try:
+                engine.place_for(store, str(home / bad))
+                check(False, bad)
+            except engine.MnemosyneError:
+                check(True, f"{bad} cannot be chosen")
+    finally:
+        for key, value in keep.items():
+            os.environ.pop(key, None)
+            if value is not None:
+                os.environ[key] = value
+    return done
+
+
 def check_providers(tmp: Path, store: Any) -> int:
     """The connectors, the locks and the saved choice. No AI is asked."""
     done = 0
@@ -1367,13 +1612,13 @@ def check_providers(tmp: Path, store: Any) -> int:
               "a key of the environment goes only to its owner")
         del os.environ["OPENAI_API_KEY"]
         check("key" in (providers.make({}, "openai-api", "m", "https://two.example/v1").missing() or ""), "another computer needs a key")
-        check(providers.make({}, "openai-api", "m").missing() is None, "this computer does not")
+        check(providers.make({}, "ollama", "m").missing() is None, "this computer does not")
         check(providers.make({}).id == "claude" and providers.make({}).model == "sonnet", "without a choice it is Claude Code")
 
         argv, ask, env = ai.command(folder, "RULES", schema, {"say": 1}, 5)
         check("sk-secret" not in " ".join(argv) and b"sk-secret" not in ask and env[providers.KEY_VARIABLE] == "sk-secret", "the key is no argument and not in the request file")
         check(json.loads(ask)["plain_body"].get("response_format") is None, "a server without response_format is asked again")
-        argv, ask, env = providers.make({}, "openai-api", "m").command(folder, "RULES", schema, {}, 5)
+        argv, ask, env = providers.make({}, "ollama", "m").command(folder, "RULES", schema, {}, 5)
         check(json.loads(ask)["url"].endswith(":11434/api/chat") and json.loads(ask)["body"]["options"]["num_ctx"] >= 16384, "Ollama reads all of the rules")
         check("fallbacks" in providers.ClaudeApi(key="k").request("r", schema, {})["body"] and "fallbacks" not in providers.ClaudeApi(url="https://proxy.example", key="k").request("r", schema, {})["body"],
               "fallbacks are asked of Anthropic only")
@@ -1426,6 +1671,16 @@ def check_providers(tmp: Path, store: Any) -> int:
     return done
 
 
+def count_obsidian_reviews(vault: Optional[str]) -> None:
+    """Reviews done in Obsidian, with its Spaced Repetition plugin, are taken in before the page opens."""
+    try:
+        store = engine.StateStore(engine.VaultGate(vault_override=vault))
+        if store.has("learner-model.json"):
+            engine.cmd_sync_sr(store, argparse.Namespace(topic=None))
+    except Exception as exc:  # a note that cannot be read must not keep the dock from starting
+        print(f"Reviews made in Obsidian were not read: {getattr(exc, 'message', exc)}", file=sys.stderr)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Study Dock in which an AI plans, teaches and grades")
     parser.add_argument("--vault", default=None, help="notes folder for this run (default: same as mnemosyne.py)")
@@ -1452,6 +1707,7 @@ def main() -> int:
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))  # so that `finally` also runs on a plain kill
     ui = ["--vault", args.vault] if args.vault else []
     ui += ["ui", "--port", str(args.port)] + (["--no-browser"] if args.no_browser else [])
+    count_obsidian_reviews(args.vault)
     try:
         return engine.main(ui)
     finally:

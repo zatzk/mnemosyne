@@ -132,7 +132,7 @@ mnemosyne/
 
 ## 4. Where Things Are Kept, Private Folders & Zettelkasten Graduation
 
-Nothing about your folders is built in. Choose them in the Study Dock (**Menu -> Where things are kept**) or on the command line:
+Nothing about your folders is built in. Choose them in the Study Dock (**Menu -> Folders**, where your desktop's own folder window opens) or on the command line:
 
 ```bash
 python3 scripts/mnemosyne.py where                               # what is where
@@ -156,14 +156,14 @@ python3 scripts/mnemosyne.py init
 python3 scripts/mnemosyne.py doctor
 ```
 
-### Search by Meaning
+### Search by Meaning (“My notes in lessons”)
 
-It is **off** until you turn it on, in the dock or with `python3 scripts/meaning.py on`.
+It is **off** until you turn it on, in the dock (menu, **My notes in lessons**) or with `python3 scripts/meaning.py on`.
 
 | | |
 | :--- | :--- |
 | **What is read** | Every Markdown note in the notes folder, and the ideas of your topics. Not private folders, hidden folders, the progress data, links, or the notes that Mnemosyne wrote itself. |
-| **Model** | `bge-m3` in [ollama](https://ollama.com) by default, which knows many languages and runs on your computer (`ollama pull bge-m3`, about 1.2 GB). Or any API in the OpenAI format: then the text of your notes is sent to it. |
+| **Model** | `bge-m3` in [ollama](https://ollama.com) by default, which knows many languages and runs on your computer (downloaded from the dialog, or with `ollama pull bge-m3`; about 1.2 GB). Or any API in the OpenAI format: then the text of your notes is sent to it. |
 | **Index** | A file in `~/.cache/mnemosyne/` (default), Qdrant (`--store http://127.0.0.1:6333`) or PostgreSQL with pgvector (`--store postgresql://...`, needs `psycopg`). |
 | **What the AI gets** | With a plan or a lesson request: the learned ideas and the passages of your notes that are close to it. This is true also when the model that compares texts runs on your computer. |
 | **Turning it off** | Deletes the index. |
@@ -187,7 +187,7 @@ python3 scripts/meaning.py off
 | **`Mnemosyne/Mnemosyne World Model.canvas`** | All topics in one canvas, only when you export it (`canvas --global`). |
 | **`Mnemosyne/attachments/`** | Verified `.svg` diagrams, interactive `-explorable.html` files, and `report.html`. |
 
-**One folder for everything:** `Mnemosyne/` stands for the one folder that holds all notes. You choose the folder it is in: the Study Dock asks at the start, **`Where things are kept`** in its menu changes it, and so does `python3 scripts/mnemosyne.py home --main "Study"`. The folder moves with everything in it, also your own notes. Topics from before this folder existed are brought in.
+**One folder for everything:** `Mnemosyne/` stands for the one folder that holds all notes. You choose the folder it is in: the Study Dock asks at the start, **`Folders`** in its menu changes it, and so does `python3 scripts/mnemosyne.py home --main "Study"`. The folder moves with everything in it, also your own notes. Topics from before this folder existed are brought in.
 
 `<topic folder>` is the `folder` of the topic, or `Mnemosyne/<Domain>/<Title>` when it has none. It holds the map, the canvas, one note per learned idea and `drawings/`. A note never moves: only its `status` changes.
 
@@ -379,9 +379,9 @@ This launches a zero-dependency, air-gapped local loopback companion (`127.0.0.1
 - **Study Inside the Graph:** **`Review`** and **`Learn`** (or `N`) take you to the next question. Write your answer, optionally **Think Out Loud** (typed or with **`Dictate`**), choose one of the 4 confidence levels, and commit with `Ctrl`+`Enter`. The claim is shown only after you commit.
 - **Graded Right After You Commit (`dock.py`):** The card turns yellow and a light runs around it while the AI grades, which takes a few seconds. Then it shows if you were right, what was missing, and the ideas it unlocked. You can go on studying meanwhile. An answer that was not right yet has a **`Try again`** button. If grading fails, the answer is kept, the card says why, and you can try again.
 - **How `dock.py` Grades:** It asks the chosen AI once per answer (and once per lesson when it plans a topic). The AI gets the blind envelope (question, claim, criteria and your answer) and the assessor's rules, with no tools and no other files. "I don't remember" is graded without an AI. The Obsidian notes follow each grade. The engine itself never starts other programs, and `mnemosyne.py ui` stays offline: there an answer waits until you run `/review`, and the open page notices the grade by itself.
-- **Choose Your AI:** **`AI`** in the menu picks who plans, teaches and grades. It asks the new one something small first, and changes only when it answers. Without a choice it is Claude Code.
-- **Choose Where Things Are Kept:** **`Where things are kept`** in the menu sets the notes folder, the folder inside it, where the progress data goes (files, SQLite or PostgreSQL) and which folders are private. It waits while the AI is working. See section 4.
-- **Search by Meaning (off until you turn it on):** **`Search by meaning`** in the menu. New plans build on what you learned in other topics, lessons are written with passages of your own notes in view (the lesson names them), and learned ideas that are easy to mix up link to each other and are reviewed one after the other. See section 4.
+- **Choose Your AI:** **`AI teacher`** in the menu picks who plans, teaches and grades, and which model, from the list that the service offers: Claude Code, Antigravity, Codex, Ollama, the Claude API or another service in the OpenAI format. It asks the new one something small first, and changes only when it answers. Without a choice it is Claude Code.
+- **Choose Where Things Are Kept:** **`Folders`** in the menu. **`Choose folder…`** opens the folder window of your desktop (`zenity` or `kdialog`; without one the page lists the folders): pick the folder that will contain `Mnemosyne/`. Under **Advanced** are the progress data (with the notes, another folder, SQLite or PostgreSQL), the private folders, and **`Rebuild note files`** for a note that was damaged or deleted. It waits while the AI is working. See section 4.
+- **My Notes in Lessons (off until you turn it on):** **`My notes in lessons`** in the menu. It searches by meaning, so other words and other languages count. New plans build on what you learned in other topics, lessons are written with passages of your own notes in view (the lesson names them), and learned ideas that are easy to mix up link to each other and are reviewed one after the other. The dialog downloads the model (`bge-m3`, about 1.2 GB, into [ollama](https://ollama.com)) with a progress bar. See section 4.
 
   | Choice | Needs | What you write goes to |
   | :--- | :--- | :--- |

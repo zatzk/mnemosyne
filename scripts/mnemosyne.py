@@ -7312,7 +7312,6 @@ def _generate_dock_canvas_html() -> str:
   dialog::backdrop { background: rgba(3, 5, 8, 0.7); }
   dialog h2 { margin-bottom: 12px; font-size: 19px; font-weight: 600; letter-spacing: -0.01em; }
   dialog label { display: block; margin-top: 12px; }
-  #homeShow { margin-top: 10px; white-space: pre-line; }
   #aiGoes { margin-top: 8px; color: var(--muted); font-size: 13px; }
   dialog label select { display: block; width: 100%; min-height: 40px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 2px; background: var(--card); font-size: 15px; }
   dialog label :is(input, textarea, select) { margin-top: 5px; font-family: "Space Grotesk", system-ui, sans-serif; letter-spacing: 0; text-transform: none; color: var(--text); }
@@ -7323,11 +7322,30 @@ def _generate_dock_canvas_html() -> str:
   .found { margin: 8px 0 0; list-style: none; }
   .found button { justify-content: space-between; width: 100%; min-height: 38px; padding: 4px 11px; border-color: transparent; background: none; text-align: left; white-space: normal; }
   .found button:hover, .found button.on { border-color: var(--accent); background: var(--focus); }
-  .folders { max-height: 168px; overflow-y: auto; }
-  dialog .browse { margin-top: 6px; }
+  .folders { max-height: 240px; overflow-y: auto; }
   dialog summary { margin-top: 14px; cursor: pointer; }
   .sources { margin: 4px 0 0; padding-left: 18px; }
   .found small { font: 11px/16px var(--mono); color: var(--muted); white-space: nowrap; }
+  .menu .caps { padding: 8px 11px 2px; }
+  .menu hr { margin: 6px 4px; border: 0; border-top: 1px solid var(--line); }
+  .menu button.two { flex-direction: column; align-items: flex-start; gap: 0; padding-top: 5px; padding-bottom: 5px; }
+  .menu button small { max-width: 290px; overflow: hidden; font: 11px/16px var(--mono); color: var(--muted); text-overflow: ellipsis; white-space: nowrap; }
+  dialog .field { margin-top: 14px; }
+  dialog .hint { margin-top: 6px; font-size: 13.5px; line-height: 1.5; color: var(--muted); }
+  dialog .hint.busy-text { color: var(--busy); }
+  dialog .hint:empty { display: none; }
+  .path { display: flex; align-items: center; gap: 10px; margin-top: 6px; padding: 7px 7px 7px 12px; border: 1px solid var(--strong); border-radius: 2px; background: var(--bg); }
+  .path > span { flex: 1; min-width: 0; font: 13px/19px var(--mono); overflow-wrap: anywhere; }
+  .path > button { flex: none; }
+  .rows { list-style: none; }
+  .rows li { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 4px 0; padding: 2px 2px 2px 12px; border: 1px solid var(--line); font: 13px/19px var(--mono); overflow-wrap: anywhere; }
+  .points { margin: 6px 0 0 18px; color: var(--second); }
+  .points li { margin-top: 2px; }
+  .status { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 14px; padding: 12px; border: 1px solid var(--strong); border-radius: 2px; background: var(--bg); }
+  .status p { flex: 1; min-width: 200px; margin: 0; color: var(--text); }
+  .status progress { order: 3; flex-basis: 100%; height: 6px; accent-color: var(--accent); }
+  dialog [hidden] { display: none; }
+  dialog > .acts { margin-top: 14px; }
   .keys { display: grid; grid-template-columns: auto 1fr; gap: 9px 18px; }
   .keys dd { color: var(--second); }
   .keys kbd { padding: 1px 6px; border: 1px solid var(--strong); border-radius: 2px; color: var(--text); }
@@ -7372,11 +7390,12 @@ def _generate_dock_canvas_html() -> str:
 <div class="menu" id="menu" popover>
   <button type="button" data-do="find">Find an idea <kbd>/</kbd></button>
   <button type="button" data-do="topic">New topic</button>
-  <button type="button" data-do="home">Where things are kept</button>
-  <button type="button" data-do="ai" id="aiItem" hidden>AI</button>
-  <button type="button" data-do="meaning" id="meaningItem" hidden>Search by meaning</button>
+  <p class="caps">Settings</p>
+  <button type="button" class="two" data-do="home" id="homeItem">Folders<small></small></button>
+  <button type="button" class="two" data-do="ai" id="aiItem" hidden>AI teacher<small></small></button>
+  <button type="button" class="two" data-do="meaning" id="meaningItem" hidden>My notes in lessons<small></small></button>
+  <hr>
   <button type="button" data-do="canvas">Export to an Obsidian canvas</button>
-  <button type="button" data-do="sync">Write the notes again</button>
   <button type="button" data-do="keys">Keyboard shortcuts <kbd>?</kbd></button>
 </div>
 
@@ -7414,69 +7433,111 @@ def _generate_dock_canvas_html() -> str:
 </dialog>
 <dialog id="homeBox" aria-labelledby="homeHead">
   <form method="dialog" id="homeForm">
-    <h2 id="homeHead">Where should things be kept?</h2>
-    <p>Mnemosyne makes one folder and keeps all its notes in it, so they never mix with yours. The notes are Markdown files: Obsidian opens them, and so does any editor.</p>
-    <label>Notes folder<input id="homeNotes" type="text" autocomplete="off" spellcheck="false"></label>
-    <button type="button" class="plain browse" id="homeBrowse" aria-expanded="false">Browse</button>
-    <ul class="found folders" id="homeFolders" hidden></ul>
-    <label>Folder inside it<select id="homeMain"></select></label>
-    <p class="mono" id="homeShow"></p>
+    <h2 id="homeHead">Where your notes are saved</h2>
+    <p>Mnemosyne writes its notes in one folder named Mnemosyne. It does not change your other notes.</p>
+    <p class="caps field">Mnemosyne folder</p>
+    <div class="path">
+      <span id="homeShow"></span>
+      <button type="button" id="homeChoose">Choose folder…</button>
+    </div>
+    <p class="hint">Choose the folder that will contain it. For example, choose “Areas” and you get “Areas/Mnemosyne”.</p>
+    <p class="hint" id="homeVault"></p>
+    <p class="hint busy-text" id="homeMoves" hidden>When you save, your Mnemosyne folder and everything in it moves there.</p>
     <details id="homeMore">
-      <summary>Progress data and private folders</summary>
-      <label>Progress data<select id="homeData">
-        <option value="notes">Files with your notes</option>
-        <option value="folder">Files in another folder</option>
-        <option value="sqlite">A SQLite database</option>
-        <option value="postgresql">A PostgreSQL database</option>
+      <summary>Advanced: progress data and private folders</summary>
+      <label>Progress data: schedules, answers and grades<select id="homeData">
+        <option value="notes">With my notes (recommended)</option>
+        <option value="folder">In another folder</option>
+        <option value="sqlite">In an SQLite database file</option>
+        <option value="postgresql">On a PostgreSQL server</option>
       </select></label>
-      <label id="homeAtRow"><span id="homeAtName"></span><input id="homeAt" type="text" autocomplete="off" spellcheck="false"></label>
-      <p>Your schedules, answers and grades. They are copied to a new place, and the old copy stays.</p>
-      <label>Private folders, one on each line<textarea id="homePrivate" rows="2" spellcheck="false"></textarea></label>
-      <p>Mnemosyne never opens them. A name alone, like Diary, counts anywhere in the notes folder.</p>
+      <div class="path" id="homeAtPath">
+        <span id="homeAtShow"></span>
+        <button type="button" id="homeAtChoose"></button>
+      </div>
+      <label id="homeAtRow">Database address<input id="homeAt" type="password" autocomplete="off" spellcheck="false" placeholder="postgresql://user:password@host/name"></label>
+      <p class="hint">A change copies the data. The old copy stays.</p>
+      <p class="caps field">Private folders: Mnemosyne never opens these</p>
+      <ul class="rows" id="homePrivate"></ul>
+      <button type="button" id="homeAddPrivate">Add folder…</button>
+      <p class="caps field">Note files</p>
+      <p class="hint">Only needed if a Mnemosyne note is damaged or missing. It writes the notes, maps and canvases again from your saved progress. The AI is not used, and what you wrote under “My notes” stays.</p>
+      <button type="button" id="homeRebuild">Rebuild note files</button>
+      <p class="hint" id="homeRebuilt" role="status"></p>
     </details>
+    <p class="hint busy-text" id="homeWait" role="status"></p>
     <p class="oops" id="homeOops" role="alert"></p>
     <div class="acts">
-      <button type="button" class="plain" data-close>Not now</button>
+      <button type="button" class="plain" data-close id="homeNo">Cancel</button>
       <button type="submit" class="primary" id="homeGo">Save</button>
     </div>
   </form>
 </dialog>
+<dialog id="pickBox" aria-labelledby="pickHead">
+  <h2 id="pickHead">Choose a folder</h2>
+  <p class="mono" id="pickAt"></p>
+  <ul class="found folders" id="pickList"></ul>
+  <p class="oops" id="pickOops" role="alert"></p>
+  <div class="acts">
+    <button type="button" class="plain" data-close>Cancel</button>
+    <button type="button" class="primary" id="pickGo">Use this folder</button>
+  </div>
+</dialog>
 <dialog id="aiBox" aria-labelledby="aiHead">
   <form method="dialog" id="aiForm">
-    <h2 id="aiHead">Which AI should teach you?</h2>
+    <h2 id="aiHead">Which AI teaches you?</h2>
     <p>It plans topics, writes lessons and grades your answers.</p>
-    <label>AI<select id="aiPick"></select></label>
-    <p id="aiGoes"></p>
-    <label id="aiUrlRow">Address<input id="aiUrl" type="text" inputmode="url" autocomplete="off" spellcheck="false" placeholder="the address that the service gives"></label>
-    <label>Model<input id="aiModel" type="text" autocomplete="off" spellcheck="false"></label>
+    <label>AI service<select id="aiPick"></select></label>
+    <p class="hint" id="aiGoes"></p>
+    <label id="aiUrlRow">Address of the service<input id="aiUrl" type="text" inputmode="url" autocomplete="off" spellcheck="false" placeholder="the address that the service gives"></label>
     <label id="aiKeyRow">API key<input id="aiKey" type="password" autocomplete="off"></label>
+    <label>Model<select id="aiModel"></select></label>
+    <label id="aiOtherRow">Name of the model<input id="aiOther" type="text" autocomplete="off" spellcheck="false"></label>
+    <p class="hint" id="aiList" role="status"></p>
+    <button type="button" class="plain" id="aiUrlShow">Use another address</button>
     <p class="oops" id="aiOops" role="alert"></p>
     <div class="acts">
       <button type="button" class="plain" data-close>Cancel</button>
-      <button type="submit" class="primary" id="aiGo">Test and use</button>
+      <button type="submit" class="primary" id="aiGo">Use this AI</button>
     </div>
   </form>
 </dialog>
 <dialog id="meaningBox" aria-labelledby="meaningHead">
   <form method="dialog" id="meaningForm">
-    <h2 id="meaningHead">Search by meaning</h2>
-    <p>It finds notes and ideas that are about the same thing, also in other words or another language. Plans build on what you learned, lessons are written with your notes in view, and ideas that are easy to mix up are reviewed together.</p>
-    <label>Model that compares texts<select id="meaningKind"></select></label>
-    <label id="meaningUrlRow">Address<input id="meaningUrl" type="text" inputmode="url" autocomplete="off" spellcheck="false"></label>
-    <label>Model<input id="meaningModel" type="text" autocomplete="off" spellcheck="false"></label>
-    <label id="meaningKeyRow">API key<input id="meaningKey" type="password" autocomplete="off"></label>
-    <label>Where the index is kept<select id="meaningStoreKind">
-      <option value="">A file on this computer</option>
-      <option value="qdrant">Qdrant</option>
-      <option value="postgresql">PostgreSQL with pgvector</option>
-    </select></label>
-    <label id="meaningStoreRow"><span id="meaningStoreName"></span><input id="meaningStore" type="text" autocomplete="off" spellcheck="false"></label>
-    <label id="meaningStoreKeyRow">Its API key, if it asks for one<input id="meaningStoreKey" type="password" autocomplete="off"></label>
-    <p id="meaningGoes"></p>
-    <p class="mono" id="meaningNow" role="status"></p>
+    <h2 id="meaningHead">Use my notes in lessons</h2>
+    <p>Mnemosyne finds your notes and ideas about the same subject, even with other words or in another language.</p>
+    <p class="caps field">When this is on</p>
+    <ul class="points">
+      <li>Lessons can use your notes, and say which ones.</li>
+      <li>A new topic builds on what you already learned.</li>
+      <li>Ideas that are easy to confuse are reviewed one after the other.</li>
+    </ul>
+    <p class="hint">For example, a lesson about Docker can use a note you wrote in Portuguese about keeping the data of a container.</p>
+    <div class="status" id="meaningReady">
+      <p id="meaningReadyText" role="status"></p>
+      <progress id="meaningProgress" max="1" value="0"></progress>
+      <button type="button" id="meaningGet"></button>
+    </div>
+    <p class="hint" id="meaningGoes"></p>
+    <details id="meaningMore">
+      <summary>Advanced</summary>
+      <label>Model that compares texts runs<select id="meaningKind"></select></label>
+      <label id="meaningUrlRow">Address<input id="meaningUrl" type="text" inputmode="url" autocomplete="off" spellcheck="false"></label>
+      <label id="meaningKeyRow">API key<input id="meaningKey" type="password" autocomplete="off"></label>
+      <label>Model<select id="meaningModel"></select></label>
+      <label id="meaningOtherRow">Name of the model<input id="meaningOther" type="text" autocomplete="off" spellcheck="false"></label>
+      <label>Where the index is kept<select id="meaningStoreKind">
+        <option value="">A file on this computer (recommended)</option>
+        <option value="qdrant">A Qdrant server</option>
+        <option value="postgresql">PostgreSQL with pgvector</option>
+      </select></label>
+      <label id="meaningStoreRow"><span id="meaningStoreName"></span><input id="meaningStore" type="text" autocomplete="off" spellcheck="false"></label>
+      <label id="meaningStoreKeyRow">Its API key, if it asks for one<input id="meaningStoreKey" type="password" autocomplete="off"></label>
+    </details>
     <p class="oops" id="meaningOops" role="alert"></p>
+    <p class="hint" id="meaningOffNote">Turning it off deletes the search index. Your notes and the model stay.</p>
     <div class="acts">
-      <button type="button" class="plain" data-close>Cancel</button>
+      <button type="button" class="plain" data-close>Close</button>
       <button type="button" class="plain" id="meaningOff">Turn off</button>
       <button type="submit" class="primary" id="meaningGo">Turn on</button>
     </div>
@@ -7718,10 +7779,12 @@ const dock = {
     const before = new Map([...this.items].map(([k, i]) => [k, i.nd]));
     this.busy = Object.fromEntries(this.world.topics.map(t => [t.slug, { planning: t.planning, writing: t.nodes.some(n => n.writing) }]));
     this.world = world;
+    const item = (id, value) => { $(id).querySelector('small').textContent = value; };
+    item('homeItem', world.where.folder);
     $('aiItem').hidden = !world.ai;
-    if (world.ai) $('aiItem').textContent = `AI: ${world.ai.title}`;
+    if (world.ai) item('aiItem', world.ai.model ? `${world.ai.title}, ${world.ai.model}` : world.ai.title);
     $('meaningItem').hidden = !world.meaning;
-    if (world.meaning) $('meaningItem').textContent = `Search by meaning: ${world.meaning.on ? 'on' : 'off'}`;
+    if (world.meaning) item('meaningItem', world.meaning.on ? 'On' : 'Off');
     this.rev = world.rev;
     this.sync();
     if (first) this.start();
@@ -9432,111 +9495,216 @@ $('topicForm').onsubmit = async e => {
     dock.look(dock.topicView(dock.regions.get(topic)));
   } catch (err) { $('topicOops').textContent = `The topic was not created: ${err.message}`; }
 };
-// Where notes and progress data are kept. The page asks once, and the menu can change it
-const DATA_PLACE = { folder: 'Folder', sqlite: 'Database file', postgresql: 'Database address' };
-let kept = null;
-const dataKept = () => {
-  const { data_in_notes: within, data_kind: kind, data } = dock.world.where;
-  return within ? { kind: 'notes', at: '' } : { kind, at: kind === 'sqlite' ? data.replace(/^sqlite:\/\//, '') : data };
-};
-const privateList = () => $('homePrivate').value.split('\n').map(line => line.trim()).filter(Boolean);
-function mainChoices(names, chosen) {
-  $('homeMain').replaceChildren(...['', ...names].map(name => new Option(name || 'No folder (the top of the notes folder)', name)));
-  if (chosen && !names.includes(chosen)) $('homeMain').add(new Option(chosen, chosen));
-  $('homeMain').value = chosen;
-  $('homeMain').onchange();
+// Folders, the AI and the search are settings: each has one dialog, opened from the menu
+const pause = ms => new Promise(go => setTimeout(go, ms));
+// A job the dock runs in the background, asked about until it is done
+async function answered(path, id, every = 350) {
+  let told = { done: false };
+  while (!told.done) {
+    await pause(every);
+    told = await api(`${path}?id=${id}`);
+  }
+  return told;
 }
-function openHomeBox() {
+
+// Choosing a folder: the window of the desktop, or a list in the page where there is none
+async function chooseFolder(what, at, wait) {
+  let opened = null;
+  try { opened = await api('/api/pick', { what, at }); } catch {}
+  if (!opened) return pickInPage(at);
+  wait.textContent = 'Choose in the window that opened. It may be behind your browser.';
+  try {
+    const told = await answered('/api/pick', opened.id);
+    if (told.failed) throw new Error(told.failed);
+    return told.path || null;
+  } finally { wait.textContent = ''; }
+}
+function pickInPage(at) {
+  return new Promise(done => {
+    let here = '';
+    const show = async to => {
+      try {
+        const list = await api(`/api/folders?in=${encodeURIComponent(to)}`);
+        here = list.at;
+        $('pickAt').textContent = here;
+        $('pickOops').textContent = '';
+        const row = (label, path) => {
+          const button = make('button', 'plain', label);
+          button.onclick = () => show(path);
+          const item = make('li');
+          item.append(button);
+          return item;
+        };
+        $('pickList').replaceChildren(...(list.parent === list.at ? [] : [row('Up one folder', list.parent)]),
+          ...list.folders.map(name => row(name, `${list.at.replace(/\/$/, '')}/${name}`)),
+          ...(list.folders.length ? [] : [make('li', 'hint', 'No folders inside this one.')]));
+      } catch (err) {
+        if (to) return show('');  // the folder is not there: start at the notes folder
+        $('pickOops').textContent = err.message;
+      }
+    };
+    $('pickGo').onclick = () => { $('pickBox').returnValue = here; $('pickBox').close(here); };
+    $('pickBox').returnValue = '';
+    $('pickBox').onclose = () => done($('pickBox').returnValue || null);
+    $('pickBox').showModal();
+    show(at);
+  });
+}
+
+// Where notes and progress data are kept
+let kept = null;
+let wanted = null;  // what the dialog shows, and saves
+const join = (...parts) => parts.filter(Boolean).join('/');
+function showPlaces() {
+  const { where } = dock.world;
+  $('homeShow').textContent = join(wanted.notes, wanted.main, 'Mnemosyne');
+  $('homeVault').textContent = wanted.vault ? `Obsidian vault: ${wanted.vault}` : 'Not inside an Obsidian vault. Any text editor can open the notes.';
+  $('homeMoves').hidden = !kept.chosen || (wanted.notes === kept.notes && wanted.main === kept.main);
+  const kind = $('homeData').value;
+  $('homeAtPath').hidden = kind !== 'folder' && kind !== 'sqlite';
+  $('homeAtShow').textContent = wanted.at[kind] || (kind === 'sqlite' ? 'No file chosen yet' : 'No folder chosen yet');
+  $('homeAtChoose').textContent = kind === 'sqlite' ? 'Choose file…' : 'Choose folder…';
+  $('homeAtRow').hidden = kind !== 'postgresql';
+  $('homePrivate').replaceChildren(...wanted.private.map((name, i) => {
+    const item = make('li', '', name.includes('/') ? name : `Every folder named ${name}`);
+    const remove = make('button', 'plain', 'Remove');
+    remove.disabled = where.fixed;
+    remove.setAttribute('aria-label', `Remove ${name} from the private folders`);
+    remove.onclick = () => { wanted.private.splice(i, 1); showPlaces(); };
+    item.append(remove);
+    return item;
+  }));
+}
+async function openHomeBox() {
   const { where, home } = dock.world;
-  kept = { ...where, main: home.main, ...dataKept() };
-  $('homeOops').textContent = where.fixed ? 'The folders were given when the dock was started, so only the folder inside can be chosen here.' : '';
-  $('homeNotes').value = where.notes;
-  mainChoices(home.choices, home.main);
-  $('homeData').value = kept.kind;
-  $('homeData').onchange();
-  $('homePrivate').value = where.private.join('\n');
-  for (const id of ['homeNotes', 'homeBrowse', 'homeData', 'homeAt', 'homePrivate']) $(id).disabled = where.fixed;
-  $('homeFolders').hidden = true;
+  const within = where.data_in_notes;
+  const kind = within ? 'notes' : where.data_kind;
+  const at = within ? '' : kind === 'sqlite' ? where.data.replace(/^sqlite:\/\//, '') : where.data;
+  kept = { notes: where.notes, main: home.main, chosen: home.chosen, kind, at, private: [...where.private] };
+  wanted = { notes: where.notes, main: home.main, vault: '', at: { [kind]: at }, private: [...where.private] };
+  try { wanted.vault = (await api(`/api/place?folder=${encodeURIComponent(join(where.notes, home.main) || where.notes)}`)).vault; } catch {}
+  for (const id of ['homeOops', 'homeWait', 'homeRebuilt']) $(id).textContent = '';
+  if (where.fixed) $('homeOops').textContent = 'The notes folder was set when the dock was started, so only a folder inside it can be chosen.';
+  $('homeData').value = kind;
+  for (const id of ['homeData', 'homeAtChoose', 'homeAt', 'homeAddPrivate']) $(id).disabled = where.fixed;
+  $('homeAt').value = kind === 'postgresql' ? at : '';
+  $('homeNo').textContent = home.chosen ? 'Cancel' : 'Not now';
   $('homeMore').open = false;
+  showPlaces();
   $('homeBox').showModal();
 }
-$('homeMain').onchange = () => {
-  const main = $('homeMain').value;
-  $('homeShow').textContent = `${main ? `${main} / ` : ''}Mnemosyne / subject / topic`;
-};
-$('homeData').onchange = () => {
-  const kind = $('homeData').value;
-  $('homeAtRow').hidden = kind === 'notes';
-  $('homeAtName').textContent = DATA_PLACE[kind] || '';
-  $('homeAt').type = kind === 'postgresql' ? 'password' : 'text';  // the address may hold a password
-  $('homeAt').value = kind === kept.kind ? kept.at : '';
-  $('homeAt').placeholder = kind === 'postgresql' ? 'postgresql://user:password@host/name' : kind === 'sqlite' ? '/home/you/mnemosyne.db' : '/home/you/mnemosyne-data';
-};
-const folderList = at => api(`/api/folders?in=${encodeURIComponent(at)}`);
-async function showFolders(at) {
-  const list = await folderList(at);
-  $('homeNotes').value = list.at;
-  const row = (label, path) => {
-    const button = make('button', 'plain', label);
-    button.type = 'button';
-    button.onclick = () => showFolders(path).catch(err => { $('homeOops').textContent = err.message; });
-    const item = make('li');
-    item.append(button);
-    return item;
-  };
-  $('homeFolders').replaceChildren(...(list.parent === list.at ? [] : [row('Up one folder', list.parent)]),
-    ...list.folders.map(name => row(name, `${list.at.replace(/\/$/, '')}/${name}`)));
-  $('homeFolders').hidden = false;
+async function choosing(button, what, at, use) {
+  button.disabled = true;
   $('homeOops').textContent = '';
-  mainChoices(list.folders, list.at === kept.notes ? kept.main : '');
-}
-$('homeBrowse').onclick = () => {
-  if (!$('homeFolders').hidden) { $('homeFolders').hidden = true; return; }
-  showFolders($('homeNotes').value.trim()).catch(err => { $('homeOops').textContent = err.message; });
-};
-$('homeNotes').onchange = async () => {
   try {
-    const list = await folderList($('homeNotes').value.trim());
-    mainChoices(list.folders, list.at === kept.notes ? kept.main : '');
-    $('homeOops').textContent = '';
+    const path = await chooseFolder(what, at, $('homeWait'));
+    if (path && $('homeBox').open) await use(path);
   } catch (err) { $('homeOops').textContent = err.message; }
+  button.disabled = false;
+}
+$('homeChoose').onclick = () => choosing($('homeChoose'), 'inside', join(wanted.notes, wanted.main) || wanted.notes, async path => {
+  const place = await api(`/api/place?folder=${encodeURIComponent(path)}`);
+  Object.assign(wanted, { notes: place.notes, main: place.main, vault: place.vault });
+  showPlaces();
+});
+$('homeData').onchange = showPlaces;
+$('homeAtChoose').onclick = () => {
+  const kind = $('homeData').value;
+  const file = kind === 'sqlite';
+  choosing($('homeAtChoose'), file ? 'database' : 'data', wanted.at[kind] || wanted.notes, path => {
+    // The list in the page only chooses folders: the file goes inside
+    wanted.at[kind] = file && !/\.(db|sqlite3?)$/.test(path) ? `${path.replace(/\/$/, '')}/mnemosyne.db` : path;
+    showPlaces();
+  });
+};
+$('homeAddPrivate').onclick = () => choosing($('homeAddPrivate'), 'private', wanted.notes, path => {
+  const inside = path.startsWith(`${wanted.notes}/`) ? path.slice(wanted.notes.length + 1).replace(/\/$/, '') : '';
+  if (!inside) throw new Error('Choose a folder inside your notes folder.');
+  if (!wanted.private.includes(inside)) wanted.private.push(inside);
+  showPlaces();
+});
+$('homeRebuild').onclick = async () => {
+  $('homeRebuild').disabled = true;
+  $('homeRebuilt').textContent = 'Rebuilding…';
+  try {
+    const done = await api('/api/sync', {});
+    $('homeRebuilt').textContent = `Done. ${plural(done.compiled_notes_count || 0, 'note', 'notes')} written.`;
+    await dock.load();
+  } catch (err) { $('homeRebuilt').textContent = `Could not rebuild: ${err.message}`; }
+  $('homeRebuild').disabled = false;
 };
 $('homeForm').onsubmit = async e => {
   e.preventDefault();
   const asked = {};
-  const notes = $('homeNotes').value.trim().replace(/(.)\/+$/, '$1');
-  const main = $('homeMain').value;
   const kind = $('homeData').value;
-  const at = $('homeAt').value.trim();
-  if (notes !== kept.notes) asked.notes = notes;
+  const at = kind === 'postgresql' ? $('homeAt').value.trim() : (wanted.at[kind] || '');
+  if (wanted.notes !== kept.notes) asked.notes = wanted.notes;
   if (kind !== kept.kind || (kind !== 'notes' && at !== kept.at)) {
-    if (kind !== 'notes' && !at) { $('homeMore').open = true; $('homeOops').textContent = 'Say where the data should go.'; return; }
-    asked.data = kind === 'notes' ? '' : kind === 'sqlite' && !at.startsWith('sqlite:') ? `sqlite://${at}` : at;
+    if (kind !== 'notes' && !at) { $('homeMore').open = true; $('homeOops').textContent = 'Say where the progress data should go.'; return; }
+    asked.data = kind === 'notes' ? '' : kind === 'sqlite' ? `sqlite://${at}` : at;
   }
-  if (privateList().join('\n') !== kept.private.join('\n')) asked.private = privateList();
+  if (wanted.private.join('\n') !== kept.private.join('\n')) asked.private = wanted.private;
   $('homeGo').disabled = true;
   $('homeOops').textContent = '';
   let told = {};
   try {
     if (Object.keys(asked).length) {
-      if (asked.notes !== undefined || main !== kept.main) asked.main = main;
+      if (asked.notes !== undefined || wanted.main !== kept.main) asked.main = wanted.main;
       told = await api('/api/where', asked);
-    } else await api('/api/home', { main });
+    } else await api('/api/home', { main: wanted.main });
     $('homeBox').close();
     await dock.load();
-    toast([`Your notes are in ${dock.world.where.notes}/${dock.world.where.folder}.`, ...(told.done || [])].join(' '), 9000);
+    toast([`Your notes are in ${join(dock.world.where.notes, dock.world.where.folder)}.`, ...(told.done || [])].join(' '), 9000);
   } catch (err) { $('homeOops').textContent = `Not changed. ${err.message}`; }
   $('homeGo').disabled = false;
 };
+// A click beside a dialog closes it. A click on its empty space does not
 document.querySelectorAll('[data-close]').forEach(b => { b.onclick = () => b.closest('dialog').close(); });
-document.querySelectorAll('dialog').forEach(d => { d.onclick = e => { if (e.target === d) d.close(); }; });
+document.querySelectorAll('dialog').forEach(d => {
+  d.onpointerdown = e => {
+    const box = d.getBoundingClientRect();
+    if (e.target === d && (e.clientX < box.left || e.clientX > box.right || e.clientY < box.top || e.clientY > box.bottom)) d.close();
+  };
+});
 
 // The chosen AI, by the name it is called with
 const who = () => dock.world?.ai?.name || 'The AI';
 const noAi = then => (dock.world.ai ? `No AI is ready (choose one in the menu), ${then}` : `This dock runs without an AI, ${then}`);
 
+// A list of models. The last choice opens a field, for a model that the list does not know
+const OTHER = '__other__';
+function modelChoices(select, otherRow, choices, chosen) {
+  const all = choices.some(([id]) => id === chosen) || !chosen ? choices : [[chosen, chosen], ...choices];
+  select.replaceChildren(...all.map(([id, name]) => new Option(name, id)), new Option('Another model…', OTHER));
+  select.value = chosen || (all.length ? all[0][0] : OTHER);
+  otherRow.hidden = select.value !== OTHER;
+}
+const modelChosen = (select, other) => (select.value === OTHER ? other.value.trim() : select.value);
+
 let aiState = null;
+let aiAsked = 0;  // only the newest list counts
 const aiChoice = () => aiState.choices.find(c => c.id === $('aiPick').value);
+async function aiModels(keep) {
+  const c = aiChoice();
+  const mine = ++aiAsked;
+  const own = ['agy', 'codex'].includes(c.id) ? [['', 'The tool’s own setting']] : [];
+  const chosen = keep ?? (c.model || c.model_default);
+  modelChoices($('aiModel'), $('aiOtherRow'), own.length ? own : chosen ? [[chosen, chosen]] : [], chosen);
+  $('aiList').textContent = 'Getting the list of models…';
+  try {
+    const { id } = await api('/api/models', { provider: c.id, url: $('aiUrl').value, key: $('aiKey').value });
+    const told = await answered('/api/models', id);
+    if (mine !== aiAsked) return;
+    if (told.failed) throw new Error(told.failed);
+    const list = told.models.map(m => [m.id, m.id === c.model_default && c.id === 'claude' ? `${m.name} (recommended)` : m.name]);
+    const now = $('aiModel').value === OTHER ? '' : $('aiModel').value;
+    const known = list.some(([id]) => id === now) || own.length || c.model;
+    modelChoices($('aiModel'), $('aiOtherRow'), [...own, ...list], known ? now : (list.find(([id]) => id === c.model_default)?.[0] ?? ''));
+    $('aiList').textContent = list.length ? '' : c.id === 'ollama' ? 'No model is downloaded yet. In a terminal: ollama pull, then the name of a model.' : 'The list is empty.';
+  } catch (err) {
+    if (mine === aiAsked) $('aiList').textContent = err.message;
+  }
+}
 async function openAiBox() {
   aiState = await api('/api/ai');
   $('aiPick').replaceChildren(...aiState.choices.map(c => {
@@ -9545,79 +9713,149 @@ async function openAiBox() {
     return option;
   }));
   $('aiPick').value = aiState.current;
+  $('aiGo').disabled = false;
+  $('aiBox').showModal();
   $('aiPick').onchange();
   $('aiOops').textContent = aiState.why || '';
-  $('aiBox').showModal();
 }
 $('aiPick').onchange = () => {
   const c = aiChoice();
   $('aiGoes').textContent = `What you write is sent to ${c.goes_to}`;
-  $('aiUrlRow').hidden = $('aiKeyRow').hidden = !c.api;
+  $('aiKeyRow').hidden = !c.needs_key;
+  $('aiUrlRow').hidden = !(c.needs_url || c.own_url);
+  $('aiUrlShow').hidden = !c.api || c.id === 'ollama' || !$('aiUrlRow').hidden;
   $('aiUrl').value = c.url;
-  $('aiModel').value = c.model;
-  $('aiModel').placeholder = c.model_default || (c.api ? 'the name of a model' : 'the one the tool is set to');
   $('aiKey').value = '';
-  $('aiKey').placeholder = c.has_key ? 'saved: leave empty to keep it' : 'kept on this computer only';
+  $('aiKey').placeholder = c.has_key ? 'saved: leave empty to keep it' : 'saved on this computer only';
+  $('aiOther').value = '';
   $('aiOops').textContent = '';
+  aiModels();
 };
+$('aiModel').onchange = () => { $('aiOtherRow').hidden = $('aiModel').value !== OTHER; };
+$('aiUrlShow').onclick = () => { $('aiUrlRow').hidden = false; $('aiUrlShow').hidden = true; };
+$('aiUrl').onchange = $('aiKey').onchange = () => aiModels();
 $('aiForm').onsubmit = async e => {
   e.preventDefault();
   const c = aiChoice();
+  const model = modelChosen($('aiModel'), $('aiOther'));
+  if ($('aiModel').value === OTHER && !model) { $('aiOops').textContent = 'Type the name of the model.'; return; }
   $('aiGo').disabled = true;
-  $('aiOops').textContent = 'Asking it something small…';
+  $('aiOops').textContent = 'Sending a short test question…';
   try {
-    const { id } = await api('/api/ai', { provider: c.id, model: $('aiModel').value, url: $('aiUrl').value, key: $('aiKey').value });
-    let tried = { done: false };
-    while (!tried.done) {
-      await new Promise(go => setTimeout(go, 400));
-      tried = await api(`/api/ai?id=${id}`);
-    }
+    const { id } = await api('/api/ai', { provider: c.id, model, url: c.id === 'ollama' ? '' : $('aiUrl').value, key: $('aiKey').value });
+    const tried = await answered('/api/ai', id, 400);
     if (tried.failed) throw new Error(tried.failed);
     $('aiBox').close();
     await dock.load();
     toast(`${who()} teaches you now.`);
-  } catch (err) { $('aiOops').textContent = `Not changed. ${err.message}`; }
+  } catch (err) { $('aiOops').textContent = `Not changed. ${err.message} You are still using ${aiState.title}.`; }
   $('aiGo').disabled = false;
 };
 
-// Search by meaning: off until it is turned on here
+// Use my notes in lessons (search by meaning): off until it is turned on here
 let meaningState = null;
 let meaningTimer = 0;
+let meaningBusy = false;
 const meaningKind = () => meaningState.kinds.find(k => k.id === $('meaningKind').value);
 const localAddress = url => /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:|\/|$)/.test(url);
 const storeKind = store => (!store ? '' : store.startsWith('postgres') ? 'postgresql' : 'qdrant');
-function meaningWords() {
-  const url = $('meaningUrl').value.trim() || meaningKind().url;
-  const to = localAddress(url) ? 'This model runs on this computer, so reading your notes sends nothing away.' : `The text of your notes is sent to ${url}.`;
-  $('meaningGoes').textContent = `Every note in your notes folder is read, except in private and hidden folders. ${to} Passages that fit a lesson or a plan go to ${who()} with the request.`;
-}
-function meaningNow() {
+const full = name => (name.includes(':') ? name : `${name}:latest`);
+const size = bytes => (bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${Math.round(bytes / 1e6)} MB`);
+const meaningModel = () => modelChosen($('meaningModel'), $('meaningOther'));
+const meaningFetch = () => api(`/api/meaning?url=${encodeURIComponent($('meaningKind').value === 'ollama' ? $('meaningUrl').value.trim() : '')}`);
+// What is typed in Advanced and differs from what is saved
+const meaningChanged = () => $('meaningKind').value !== meaningState.kind || $('meaningUrl').value.trim() !== meaningState.url
+  || meaningModel() !== meaningState.model || !!$('meaningKey').value || !!$('meaningStoreKey').value
+  || $('meaningStoreKind').value !== storeKind(meaningState.store) || (!!$('meaningStoreKind').value && $('meaningStore').value.trim() !== meaningState.store);
+function meaningShow() {
   const s = meaningState;
-  $('meaningNow').textContent = !s.on ? 'It is off.' : s.working ? (s.of ? `Reading your notes: ${s.read} of ${s.of}` : 'Reading your notes…')
-    : `${plural(s.notes, 'note', 'notes')} and ${plural(s.ideas, 'idea', 'ideas')} are indexed.${s.left_out ? ` ${s.left_out} too large or unreadable.` : ''}`;
+  const local = $('meaningKind').value === 'ollama';
+  const url = $('meaningUrl').value.trim() || meaningKind().url;
+  const model = meaningModel() || meaningKind().model;
+  const here = local && localAddress(url);
+  const d = s.download;
+  const have = s.local.models.some(m => full(m.name) === full(model));
+  let text = '';
+  let button = '';
+  let ready = true;
+  let progress = null;
+  if (here && d?.running) {
+    ready = false;
+    text = d.total ? `Downloading ${d.model}: ${size(d.done)} of ${size(d.total)}. You can close this window.` : `Downloading ${d.model}…`;
+    progress = d.total ? d.done / d.total : null;
+    button = 'Stop download';
+  } else if (here && d?.failed) {
+    ready = false;
+    text = `The download stopped: ${d.failed}`;
+    button = 'Continue download';
+  } else if (here && !s.local.running) {
+    ready = false;
+    text = s.local.installed ? 'Ollama is installed but not running. Start it, then check again.' : 'This needs the free program Ollama (ollama.com). Install it, then check again.';
+    button = 'Check again';
+  } else if (here && !have) {
+    ready = false;
+    text = `This needs a small model on your computer: ${model}${model === 'bge-m3' ? ', about 1.2 GB' : ''}.`;
+    button = 'Download model';
+  } else if (!s.on) {
+    text = here ? `Model ready: ${model}. It is off.` : 'It is off.';
+  } else if (s.working) {
+    text = s.of ? `On. Reading your notes: ${s.read} of ${s.of}. You can keep studying.` : 'On. Reading your notes…';
+    progress = s.of ? s.read / s.of : null;
+  } else {
+    text = `On. ${plural(s.notes, 'note', 'notes')} and ${plural(s.ideas, 'idea', 'ideas')} are ready.${s.left_out ? ` ${s.left_out} too large or unreadable.` : ''}`;
+  }
+  if ($('meaningReadyText').textContent !== text) $('meaningReadyText').textContent = text;
+  $('meaningGet').hidden = !button;
+  $('meaningGet').textContent = button;
+  $('meaningProgress').hidden = progress === null;
+  $('meaningProgress').value = progress || 0;
+  const to = here ? `The model runs on this computer. Parts of your notes that fit a lesson or a plan are sent to ${who()}.`
+    : `The text of your notes is sent to ${url}, and the parts that fit a lesson or a plan to ${who()}.`;
+  $('meaningGoes').textContent = `Private and hidden folders are not read. ${to}`;
+  const changed = s.on && meaningChanged();
+  $('meaningOff').hidden = $('meaningOffNote').hidden = !s.on;
+  $('meaningGo').hidden = s.on && !changed;
+  $('meaningGo').textContent = s.on ? 'Save' : 'Turn on';
+  $('meaningGo').disabled = meaningBusy || !ready;
+  $('meaningOff').disabled = meaningBusy;
   if (s.problem) $('meaningOops').textContent = s.problem;
 }
 async function meaningWatch() {
   clearTimeout(meaningTimer);
-  if (!$('meaningBox').open || !(meaningState.working || meaningState.on)) return;
+  if (!$('meaningBox').open || meaningBusy || !(meaningState.working || meaningState.on || meaningState.download?.running)) return;
   meaningTimer = setTimeout(async () => {
-    meaningState = await api('/api/meaning');
-    meaningNow();
+    meaningState = await meaningFetch();
+    meaningShow();
     meaningWatch();
-  }, 1000);
+  }, 800);
+}
+async function meaningModels(chosen) {
+  const k = meaningKind();
+  let list = [];
+  if (k.id === 'ollama') list = [...new Set(['bge-m3', ...meaningState.local.models.map(m => m.name.replace(/:latest$/, ''))])]
+    .map(name => [name, name === 'bge-m3' ? 'bge-m3 (recommended, many languages)' : name]);
+  modelChoices($('meaningModel'), $('meaningOtherRow'), list.length ? list : [[chosen, chosen]], chosen);
+  if (k.id !== 'openai') return;
+  try {
+    const { id } = await api('/api/models', { provider: 'openai-api', url: $('meaningUrl').value, key: $('meaningKey').value });
+    const told = await answered('/api/models', id);
+    const found = (told.models || []).filter(m => /embed/i.test(m.id)).map(m => [m.id, m.name]);
+    if (found.length && $('meaningKind').value === 'openai') modelChoices($('meaningModel'), $('meaningOtherRow'), found, chosen);
+  } catch {}
+  meaningShow();
 }
 async function openMeaningBox() {
   meaningState = await api('/api/meaning');
   const s = meaningState;
-  $('meaningKind').replaceChildren(...s.kinds.map(k => new Option(k.title, k.id)));
+  $('meaningKind').replaceChildren(...s.kinds.map(k => new Option(k.id === 'ollama' ? 'On this computer, with Ollama' : 'On a service (OpenAI format)', k.id)));
   $('meaningKind').value = s.kind;
+  meaningBusy = false;
   $('meaningKind').onchange();
   $('meaningStoreKind').value = storeKind(s.store);
   $('meaningStoreKind').onchange();
   $('meaningOops').textContent = '';
-  $('meaningOff').hidden = !s.on;
-  $('meaningGo').textContent = s.on ? 'Save' : 'Turn on';
-  meaningNow();
+  $('meaningMore').open = false;
+  meaningShow();
   $('meaningBox').showModal();
   meaningWatch();
 }
@@ -9625,13 +9863,20 @@ $('meaningKind').onchange = () => {
   const k = meaningKind();
   const same = k.id === meaningState.kind;
   $('meaningUrl').value = same ? meaningState.url : k.url;
-  $('meaningModel').value = same ? meaningState.model : k.model;
   $('meaningKey').value = '';
-  $('meaningKey').placeholder = same && meaningState.has_key ? 'saved: leave empty to keep it' : 'kept on this computer only';
+  $('meaningKey').placeholder = same && meaningState.has_key ? 'saved: leave empty to keep it' : 'saved on this computer only';
   $('meaningKeyRow').hidden = k.id === 'ollama';
-  meaningWords();
+  $('meaningOther').value = '';
+  meaningModels(same ? meaningState.model : k.model);
+  meaningShow();
 };
-$('meaningUrl').oninput = meaningWords;
+$('meaningModel').onchange = () => { $('meaningOtherRow').hidden = $('meaningModel').value !== OTHER; meaningShow(); };
+$('meaningForm').oninput = () => meaningShow();
+$('meaningUrl').onchange = async () => {
+  meaningState = await meaningFetch();
+  meaningModels(meaningModel());
+  meaningShow();
+};
 $('meaningStoreKind').onchange = () => {
   const kind = $('meaningStoreKind').value;
   const same = kind === storeKind(meaningState.store);
@@ -9643,36 +9888,47 @@ $('meaningStoreKind').onchange = () => {
   $('meaningStore').placeholder = kind === 'postgresql' ? 'postgresql://user:password@host/name' : '';
   $('meaningStoreKey').value = '';
   $('meaningStoreKey').placeholder = meaningState.has_store_key ? 'saved: leave empty to keep it' : '';
+  meaningShow();
+};
+$('meaningGet').onclick = async () => {
+  $('meaningOops').textContent = '';
+  try {
+    const running = meaningState.download?.running;
+    if (running) await api('/api/pull', { stop: true });
+    else if ($('meaningGet').textContent !== 'Check again') await api('/api/pull', { model: meaningModel() || 'bge-m3', url: $('meaningUrl').value });
+    meaningState = await meaningFetch();
+    meaningShow();
+    meaningWatch();
+  } catch (err) { $('meaningOops').textContent = err.message; }
 };
 async function meaningChange(asked, during) {
-  $('meaningGo').disabled = $('meaningOff').disabled = true;
+  meaningBusy = true;
+  meaningShow();
   $('meaningOops').textContent = '';
-  $('meaningNow').textContent = during;
+  $('meaningReadyText').textContent = during;
   clearTimeout(meaningTimer);
   try {
     const { id } = await api('/api/meaning', asked);
-    let tried = { done: false };
-    while (!tried.done) {
-      await new Promise(go => setTimeout(go, 400));
-      tried = await api(`/api/meaning?id=${id}`);
-    }
+    const tried = await answered('/api/meaning', id, 400);
     if (tried.failed) throw new Error(tried.failed);
     $('meaningBox').close();
     await dock.load();
-    toast(asked.on ? 'Search by meaning is on. Your notes are being read.' : tried.kept || 'Search by meaning is off, and its index is deleted.', 9000);
+    toast(asked.on ? 'Your notes are used in lessons now. They are being read.' : tried.kept || 'It is off, and the search index is deleted.', 9000);
+    meaningBusy = false;
   } catch (err) {
-    meaningState = await api('/api/meaning');
-    meaningNow();
+    meaningState = await meaningFetch();
+    meaningBusy = false;
+    meaningShow();
     meaningWatch();
     $('meaningOops').textContent = `Not changed. ${err.message}`;
   }
-  $('meaningGo').disabled = $('meaningOff').disabled = false;
 }
 $('meaningForm').onsubmit = e => {
   e.preventDefault();
+  if ($('meaningGo').hidden || $('meaningGo').disabled) return;
   const store = $('meaningStoreKind').value ? $('meaningStore').value.trim() : '';
-  if ($('meaningStoreKind').value && !store) { $('meaningOops').textContent = 'Say where the index should go.'; return; }
-  meaningChange({ on: true, kind: $('meaningKind').value, url: $('meaningUrl').value, model: $('meaningModel').value,
+  if ($('meaningStoreKind').value && !store) { $('meaningMore').open = true; $('meaningOops').textContent = 'Say where the index should go.'; return; }
+  meaningChange({ on: true, kind: $('meaningKind').value, url: $('meaningUrl').value, model: meaningModel(),
     key: $('meaningKey').value, store, store_key: $('meaningStoreKey').value }, 'Asking the model something small…');
 };
 $('meaningOff').onclick = () => meaningChange({ on: false }, 'Turning it off…');
@@ -9688,13 +9944,6 @@ const actions = {
     const region = dock.level === 'world' ? null : dock.region();
     const { canvas_path: path } = await api('/api/canvas', { topic: region && region.slug });
     toast(`Canvas created: ${path}`, 9000);
-  },
-  async sync() {
-    toast('Syncing notes…', 60000);
-    const region = dock.level === 'world' ? null : dock.region();
-    const done = await api('/api/sync', { topic: region && region.slug });
-    toast(`Notes synced: ${plural(done.compiled_notes_count || 0, 'note', 'notes')} written.`);
-    await dock.load();
   },
 };
 $('menu').onclick = async e => {
@@ -9925,7 +10174,7 @@ def build_dock_world(store: "StateStore", grader: Optional[Any] = None) -> Dict[
         "meaning": {"on": search.on} if search else None,
         "waiting": len(stashed),
         "grader": grader is not None and getattr(grader, "ready", True),
-        "ai": {"name": grader.ai.name, "title": grader.ai.title} if getattr(grader, "ai", None) else None,
+        "ai": {"name": grader.ai.name, "title": grader.ai.title, "model": grader.ai.model} if getattr(grader, "ai", None) else None,
         "grading": sum(1 for t in topics for n in t["nodes"] if n.get("grading")),
         "home": cmd_home(store, argparse.Namespace(main=None)),
         "where": describe_places(store),
@@ -10028,13 +10277,22 @@ class MnemosyneStudyDockHandler(http.server.BaseHTTPRequestHandler):
         if path == "/api/rev":
             self._send_json({"ok": True, "rev": dock_rev(self.store, self.grader)})
             return
+        if path in ("/api/pick", "/api/models"):
+            desk = getattr(self.grader, "picker" if path == "/api/pick" else "models", None)
+            asked = str((query.get("id") or [""])[0])
+            if not desk or not asked.isdigit():
+                self._send_json({"error": "This dock runs without an AI"}, 409)
+                return
+            self._send_json({"ok": True, **(desk.chosen(int(asked)) if path == "/api/pick" else desk.found(int(asked)))})
+            return
         if path == "/api/meaning":
             search = getattr(self.grader, "meaning", None)
             if not search:
                 self._send_json({"error": "This dock runs without an AI"}, 409)
                 return
             asked = str((query.get("id") or [""])[0])
-            self._send_json({"ok": True, **(search.tried(int(asked)) if asked.isdigit() else search.state())})
+            url = str((query.get("url") or [""])[0])
+            self._send_json({"ok": True, **(search.tried(int(asked)) if asked.isdigit() else search.state(url))})
             return
         if path == "/api/ai":
             if not hasattr(self.grader, "ai_state"):
@@ -10042,6 +10300,13 @@ class MnemosyneStudyDockHandler(http.server.BaseHTTPRequestHandler):
                 return
             asked = str((urllib.parse.parse_qs(parsed.query).get("id") or [""])[0])
             self._send_json({"ok": True, **(self.grader.tried_ai(int(asked)) if asked.isdigit() else self.grader.ai_state())})
+            return
+
+        if path == "/api/place":
+            try:
+                self._send_json(place_for(self.store, str((query.get("folder") or [""])[0])))
+            except MnemosyneError as exc:
+                self._send_json({"error": exc.message}, 400)
             return
 
         if path == "/api/folders":
@@ -10145,6 +10410,24 @@ class MnemosyneStudyDockHandler(http.server.BaseHTTPRequestHandler):
 
         if path == "/api/where":
             self._choose_places(body)
+            return
+        if path in ("/api/pick", "/api/models", "/api/pull"):
+            if not hasattr(self.grader, "picker") or not isinstance(body, dict):
+                self._send_json({"error": "This dock runs without an AI"}, 409)
+                return
+            try:
+                if path == "/api/pick":
+                    out = self.grader.picker.open(str(body.get("what") or ""), str(body.get("at") or ""))
+                elif path == "/api/models":
+                    out = self.grader.models.ask(body)
+                elif body.get("stop"):
+                    self.grader.meaning.stop_pull()
+                    out = {}
+                else:
+                    out = self.grader.meaning.pull(str(body.get("model") or ""), str(body.get("url") or ""))
+                self._send_json({"ok": True, **out})
+            except Exception as exc:  # the reason is what the page shows
+                self._send_json({"error": str(exc)}, 400)
             return
         if path == "/api/meaning":
             search = getattr(self.grader, "meaning", None)
@@ -10647,6 +10930,34 @@ def list_folders(store: StateStore, at: str) -> Dict[str, Any]:
     except PermissionError:
         raise ValidationError(f"You may not look inside {str(where)!r}.") from None
     return {"ok": True, "at": str(where), "parent": str(where.parent), "folders": names}
+
+
+def place_for(store: StateStore, chosen: str) -> Dict[str, Any]:
+    """
+    What choosing a folder for the Mnemosyne folder means: which folder holds the notes (the Obsidian
+    vault around the choice, when there is one) and which folder inside it.
+    """
+    folder = Path(chosen).expanduser()
+    if not folder.is_absolute() or not folder.is_dir():
+        raise ValidationError(f"There is no folder {chosen!r}.")
+    folder = folder.resolve()
+    if folder.name == HOME_NAME:
+        folder = folder.parent
+    if store.gate.is_private(folder) or set(folder.parts) & _SANCTUARY_PARTS:
+        raise ValidationError("Mnemosyne cannot use a private or hidden folder.")
+    current = store.gate.vault_root
+    vault = next((p for p in (folder, *folder.parents) if (p / ".obsidian").is_dir()), None)
+    if store.gate.given:  # set from outside: only a folder inside it can be chosen
+        if not folder.is_relative_to(current):
+            raise ValidationError("The notes folder was set when the dock was started. Choose a folder inside it.")
+        notes = current
+    else:
+        notes = vault or (current if folder.is_relative_to(current) else folder)
+    main = folder.relative_to(notes).as_posix()
+    main = "" if main == "." else main
+    if any(part.startswith(".") for part in main.split("/")):
+        raise ValidationError("A hidden folder cannot be used.")
+    return {"ok": True, "notes": str(notes), "main": main, "vault": vault.name if vault else ""}
 
 
 def cmd_home(store: StateStore, args: argparse.Namespace) -> Dict[str, Any]:

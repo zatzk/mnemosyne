@@ -17,6 +17,7 @@ vault or in the repository.
 The dock also starts this file itself:
     providers.py lock LOG     a hook for `agy` that refuses every tool
     providers.py post         one HTTP request, read from stdin
+    providers.py models       the models that the AI named on stdin offers
 """
 
 import json
@@ -24,6 +25,7 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import subprocess
 import sys
 import urllib.error
 import urllib.parse
@@ -261,7 +263,7 @@ class Api(AI):
 
     def __init__(self, model: str = "", url: str = "", key: str = "") -> None:
         super().__init__(model, url.strip().rstrip("/") or self.url_default, key)
-        if self.id == "openai-api" and self.model:
+        if self.id in ("openai-api", "ollama") and self.model:
             self.name = self.model
         if not self.key and self.key_variable and not check_url(self.url) and origin(self.url) == origin(self.url_default_owner):
             self.key = os.environ.get(self.key_variable, "")
@@ -351,9 +353,8 @@ class ClaudeApi(Api):
 class OpenAiApi(Api):
     """The chat format of OpenAI, which Ollama, OpenRouter and many others speak too."""
     id, title, name = "openai-api", "Another API (OpenAI format)", "The AI"
-    goes_to = "the address below. An address on this computer, like Ollama, keeps everything here. Small models grade badly."
-    url_default = "http://127.0.0.1:11434/v1"
-    url_default_owner = "https://api.openai.com/v1"
+    goes_to = "the address below."
+    url_default = url_default_owner = "https://api.openai.com/v1"
     key_variable = "OPENAI_API_KEY"
     OLLAMA_ROOM = 16384  # the grading rules alone are more than Ollama reads by default
 
@@ -393,7 +394,15 @@ class OpenAiApi(Api):
         return as_object(text, self.name)
 
 
-CHOICES = {c.id: c for c in (ClaudeCode, Antigravity, Codex, ClaudeApi, OpenAiApi)}
+class Ollama(OpenAiApi):
+    """The same format, for the models on this computer: no address and no key to fill in."""
+    id, title, name = "ollama", "Ollama (on this computer)", "The AI"
+    goes_to = "nobody: what you write stays on this computer. A small model can mark a right answer as wrong."
+    url_default = url_default_owner = "http://127.0.0.1:11434/v1"
+    key_variable = ""
+
+
+CHOICES = {c.id: c for c in (ClaudeCode, Antigravity, Codex, Ollama, ClaudeApi, OpenAiApi)}
 
 
 def config_file() -> Path:
@@ -413,6 +422,10 @@ def load() -> Dict[str, Any]:
     for part in ("models", "urls", "keys"):
         if not isinstance(config.get(part), dict):
             config[part] = {}
+    # Ollama had no choice of its own: it was the other API without an address
+    if config.get("provider") == "openai-api" and not config["urls"].get("openai-api"):
+        config["provider"] = "ollama"
+        config["models"]["ollama"] = config["models"].get("openai-api", "")
     return config
 
 
@@ -449,6 +462,71 @@ def remember(config: Dict[str, Any], ai: AI, typed_key: str = "") -> Dict[str, A
         if typed_key:
             config.setdefault("keys", {})[origin(ai.url)] = typed_key
     return config
+
+
+def fetch(url: str, headers: Optional[Dict[str, str]] = None, timeout: float = 20) -> Any:
+    """GET, as JSON. A redirect is not followed, and this computer is asked without a proxy."""
+    handlers: List[Any] = [NoRedirect()]
+    if urllib.parse.urlsplit(url).hostname in LOOPBACK:
+        handlers.append(urllib.request.ProxyHandler({}))
+    with urllib.request.build_opener(*handlers).open(urllib.request.Request(url, headers=headers or {}), timeout=timeout) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+def codex_models() -> List[Tuple[str, str]]:
+    """What `codex` itself offered the last time it ran: it has no command that lists them."""
+    home = os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex")
+    try:
+        found = json.loads(Path(home, "models_cache.json").read_text(encoding="utf-8"))["models"]
+        shown = sorted((m for m in found if m.get("visibility") == "list"), key=lambda m: m.get("priority", 99))
+        return [(str(m["slug"]), str(m.get("display_name") or m["slug"])) for m in shown]
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
+
+
+def models(provider: str, url: str = "", key: str = "") -> List[Tuple[str, str]]:
+    """(id, name) of the models that can be chosen. NoAnswer says why there is no list."""
+    ai = make(load(), provider, "", url, key)
+    try:
+        if ai.id == "claude":  # names that always mean the newest model of a kind
+            return [("sonnet", "Sonnet"), ("opus", "Opus"), ("haiku", "Haiku"), ("fable", "Fable")]
+        if ai.id == "codex":
+            return codex_models()
+        if ai.id == "agy":
+            said = subprocess.run([shutil.which("agy") or "agy", "models"], capture_output=True, text=True, timeout=30,
+                                  env=Tool.environment(), stdin=subprocess.DEVNULL)
+            rows = [line.split("\t") for line in said.stdout.splitlines() if "\t" in line]
+            return [(row[0].strip(), row[1].strip()) for row in rows if row[0].strip()]
+        assert isinstance(ai, Api)
+        wrong = check_url(ai.url)
+        if wrong:
+            raise NoAnswer(wrong)
+        if not ai.key and not ai.local():
+            raise NoAnswer("Add an API key to see the models.")
+        if ai.id == "claude-api":
+            found = fetch(f"{ai.url}/v1/models?limit=100", {"x-api-key": ai.key, "anthropic-version": "2026-10-21"})["data"]
+            return [(m["id"], m.get("display_name") or m["id"]) for m in found]
+        if ai.ollama():
+            found = fetch(f"{origin(ai.url)}/api/tags")["models"]
+            return [(m["name"], m["name"]) for m in found if m.get("capabilities") != ["embedding"]]  # those cannot teach
+        found = fetch(f"{ai.url}/models", {"Authorization": f"Bearer {ai.key}"} if ai.key else {})["data"]
+        return sorted((m["id"], m["id"]) for m in found)
+    except urllib.error.HTTPError as exc:
+        raise NoAnswer("The API key was not accepted." if exc.code in (401, 403) else f"The service answered {exc.code}.") from None
+    except (urllib.error.URLError, OSError, subprocess.SubprocessError) as exc:
+        raise NoAnswer(f"The list could not be read: {getattr(exc, 'reason', exc)}") from None
+    except (ValueError, KeyError, TypeError):
+        raise NoAnswer("The service did not give a list of models.") from None
+
+
+def list_models() -> int:
+    ask = json.load(sys.stdin)
+    try:
+        found = models(str(ask.get("provider") or ""), str(ask.get("url") or ""), str(ask.get("key") or ""))
+        print(json.dumps({"ok": True, "models": [{"id": i, "name": n} for i, n in found]}))
+    except (NoAnswer, ValueError) as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}))
+    return 0
 
 
 def lock(log: str) -> int:
@@ -497,4 +575,6 @@ if __name__ == "__main__":
         sys.exit(lock(sys.argv[2]))
     if sys.argv[1:] == ["post"]:
         sys.exit(post())
+    if sys.argv[1:] == ["models"]:
+        sys.exit(list_models())
     sys.exit("Used by dock.py")
