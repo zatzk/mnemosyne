@@ -7,16 +7,16 @@
 
 ## 1. The Inviolable Vault Sanctuary Law & the `Mnemosyne/` Folder (`CON-03`, `ASR-04`, Exit Code `2`)
 
-Mnemosyne operates directly inside the user's canonical Obsidian Vault (`MNEMOSYNE_VAULT_PATH`, defaulting to `~/GoogleDrive/Obsidian/Vault` or submodule `<repo>/vault/Vault`).
+Mnemosyne keeps notes as Markdown files in the learner's **notes folder**: any folder, an Obsidian vault too. No folder name is built in. `python3 scripts/mnemosyne.py where` shows the notes folder, the progress data and the private folders.
 
-**Everything Mnemosyne writes for the learner is in one folder, `Mnemosyne/`.** The learner chooses the main folder it is in (`python3 scripts/mnemosyne.py home` shows it, `home --main "02 - Areas"` or the menu of the Study Dock changes it, and the default is `02 - Areas/Mnemosyne`). Never create Mnemosyne files elsewhere in the vault. Only the learning data stays in `99 - Meta/mnemosyne-state/`.
+**Everything Mnemosyne writes for the learner is in one folder, `Mnemosyne/`.** The learner chooses the main folder it is in (`python3 scripts/mnemosyne.py home` shows it, `home --main "Study"` or the menu of the Study Dock changes it). Never create Mnemosyne files elsewhere in the notes folder. The progress data is in the data folder or database that `where` shows.
 
-All of `05 - Fleeting/` belongs to the learner: the **Omarchy QuickNote widget** (`~/.config/omarchy/shell.json`) and personal thoughts.
+**Private folders belong to the learner.** `where` lists them. Never read, list or write them.
 
 > [!CAUTION]
 > **HARD SANCTUARY & AIR-GAP BLOCK — EXIT CODE `2`**
 > 1. **Vault Sanctuaries:**
->    - **`05 - Fleeting/`** (all of it, with the directory of the Omarchy QuickNote widget)
+>    - **Every private folder** that `where` lists
 >    - **`.git/`** (Git repository internals)
 >    - **`.obsidian/`** (Obsidian workspace, plugin binaries, and hotkeys)
 > 2. **Loopback Air-Gap (`SEC-ANKI-01`):**
@@ -30,13 +30,13 @@ All Mnemosyne reads and writes are strictly confined to the following directory 
 
 | Vault Directory | Access Mode | Role, Lifecycle Stage & File Naming Convention |
 | :--- | :---: | :--- |
-| **`05 - Fleeting/`** | **FORBIDDEN (`Exit 2`)** | **Inviolable Sanctuary.** Omarchy QuickNote widget (`~/.config/omarchy/shell.json`) and personal scratch notes. Zero reads, zero writes. |
+| **Private folders** | **FORBIDDEN (`Exit 2`)** | The learner's own (`where` lists them). Zero reads, zero writes. |
 | **`Mnemosyne/Inbox/`** | Read / Write | **Study Inbox:** Raw study ideas, questions, paper snippets, or topic seeds dropped by the user or via `python3 scripts/mnemosyne.py inbox add`. Surfaced by `/coach` and `/learn` via `python3 scripts/mnemosyne.py inbox list`. |
 | **`<topic folder>/`** | Read / Write | **Everything about one topic:** `<Topic> MoC.md` (progress, the map with `✅`, `🔄`, `🔒`), `<Topic>.canvas`, one `<Node Title>.md` per learned idea and `drawings/`. `<topic folder>` is the `folder` of the topic, or `Mnemosyne/<Domain>/<Title>` when it has none. It holds the map, the canvas, one note per learned idea and `drawings/`. A note never moves: only its `status` changes. `status: fleeting` notes are **never pushed to Anki**. |
 | **`Mnemosyne/Mnemosyne World Model.canvas`** | Read / Write | All topics in one canvas, only when the user exports it. |
-| **`99 - Meta/00 - Templates/`** | **Read-Only** | User's Obsidian note templates (read-only reference; never overwritten). |
+| **The rest of the notes folder** | **Read-Only** | The learner's own notes. |
 | **`Mnemosyne/attachments/`** | Read / Write | Self-verified visual artifacts: `<topic>-<node>.svg` (or `viz-<slug>-<ts>.svg`) and `<topic>-<node>-explorable.html` (or `viz-<slug>-<ts>.html`), plus `report.html` dashboard. |
-| **`99 - Meta/mnemosyne-state/`** | Read / Write | **Single Authoritative State Ledger (`HLD-01`):**<br>• `.mnemosyne.lock` (PID-checked POSIX advisory mutex)<br>• `learner-model.json` (FSRS-4.5 $W[0..16]$, retention target, preferences)<br>• `topics/<slug>.json` (Curriculum DAG, node rubrics, FSRS state, OCC metadata, `anki_note_id`, `anki_card_id`)<br>• `receipts/<slug>.jsonl` (Append-only cryptographic receipt ledger)<br>• `stash.jsonl` (Crash-safe ungraded learner productions)<br>• `misconceptions.json` & `experiments.json`<br>• `conflicts/<slug>--<node>--<ts>.md` (OCC & managed-block conflict snapshots) |
+| **The progress data** (`where`) | Through the engine | **Single Authoritative State Ledger (`HLD-01`):**<br>• `.mnemosyne.lock` (PID-checked POSIX advisory mutex)<br>• `learner-model.json` (FSRS-4.5 $W[0..16]$, retention target, preferences)<br>• `topics/<slug>.json` (Curriculum DAG, node rubrics, FSRS state, OCC metadata, `anki_note_id`, `anki_card_id`)<br>• `receipts/<slug>.jsonl` (Append-only cryptographic receipt ledger)<br>• `stash.jsonl` (Crash-safe ungraded learner productions)<br>• `misconceptions.json` & `experiments.json`<br>• `conflicts/<slug>--<node>--<ts>.md` (OCC & managed-block conflict snapshots) |
 
 ### 2.1 Full Zettelkasten Graduation & Anki Promotion Workflow
 
@@ -162,5 +162,5 @@ Every compiled note (fleeting or permanent) separates **Mnemosyne-managed episte
    - Any literal occurrence of `<!-- mnemosyne:start -->`, `<!-- mnemosyne:end -->`, or standalone YAML fences `\n---\n` inside untrusted learner productions or rationales is neutralized before compilation so it can never break the managed block parser.
 3. **Malformed File Halt (Exit Code `3`):**
    - If an existing target `.md` file has corrupted YAML frontmatter (missing closing `---`) or mismatched/inverted `<!-- mnemosyne:start -->` / `<!-- mnemosyne:end -->` markers, `mnemosyne.py synthesize` refuses to clobber the file and exits with **Exit Code `3`**.
-4. **Conflict Snapshotting (`99 - Meta/mnemosyne-state/conflicts/`):**
+4. **Conflict Snapshotting (`conflicts/` in the data folder, `Mnemosyne/Conflicts/` with a database):**
    - If the SHA-256 hash of the existing content inside `<!-- mnemosyne:start --> ... <!-- mnemosyne:end -->` differs from `mnemosyne_body_hash` (meaning the user manually edited inside the managed block), or if `st_mtime_ns` changed concurrently during synthesis, `mnemosyne.py` snapshots the full prior file to `99 - Meta/mnemosyne-state/conflicts/<slug>--<node>--<timestamp>.md` before performing an atomic `.mnemosyne_tmp_*` $\rightarrow$ `os.fsync` $\rightarrow$ `os.replace` update.

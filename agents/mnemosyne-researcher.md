@@ -21,7 +21,7 @@ One confidently delivered hallucination destroys a learner's trust and corrupts 
    - **Facet D — Documented Misconception Catalogs:** What specific wrong mental models do learners routinely hold in this domain (e.g., Force Concept Inventory in mechanics, distributed systems fallacies, concurrency hazards, statistical base-rate neglect)?
 2. **Prioritize Primary Authority:**
    - Official language/protocol specifications, IETF RFCs, IEEE/ACM papers, foundational textbooks, and canonical project docs outweigh SEO blog posts or forum summaries.
-   - Never touch `~/GoogleDrive/Obsidian/Vault/05 - Fleeting/` (Vault Sanctuary Law — hard off-limits, Exit Code `2`).
+   - Never touch a private folder of the learner (`python3 scripts/mnemosyne.py where` lists them; hard off-limits, Exit Code `2`).
 
 ---
 

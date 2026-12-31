@@ -30,7 +30,7 @@ flowchart TB
     end
 
     subgraph Engine["Deterministic Python 3.10+ Core (scripts/mnemosyne.py — Stdlib Only)"]
-        VaultGate["VaultGate Sanctuary & Loopback Guard\n(Hard Exit Code 2 on 05 - Fleeting, .git, .obsidian, non-loopback URLs)"]
+        VaultGate["VaultGate Sanctuary & Loopback Guard\n(Hard Exit Code 2 on private folders, .git, .obsidian, non-loopback URLs)"]
         LockMgr["Re-Entrant POSIX PID Lock & Atomic I/O\n(.mnemosyne.lock + .mnemosyne_tmp_* + os.replace)"]
         DAGEngine["DAGEngine & Heavy-Path Binary Search\n(validate-dag, add-topic, next --frontier-of)"]
         StashEngine["Claim-Check Stash & Zero-Context Export\n(sid + stash_sha256 Verification)"]
@@ -39,13 +39,13 @@ flowchart TB
         MDCompiler["Span-Preserving YAML, Fleeting Drafts & Graduation Compiler\n(OCC st_mtime_ns + mnemosyne_body_hash)"]
     end
 
-    subgraph Vault["Canonical Obsidian Vault (MNEMOSYNE_VAULT_PATH)"]
-        Ledger[("99 - Meta/mnemosyne-state/\nlearner-model.json, topics/*.json,\nreceipts/*.jsonl, stash.jsonl, conflicts/")]
+    subgraph Vault["Your notes folder"]
+        Ledger[("Progress data (files or database)\nlearner-model.json, topics/*.json,\nreceipts/*.jsonl, stash.jsonl, conflicts/")]
         Attach[("Mnemosyne/attachments/\n<topic>-<node>.svg | -explorable.html")]
         FleetingMnem[("Mnemosyne/Inbox/\n(Study Seeds)")]
         MOCs[("topic folder/\n<Topic> MoC.md, <Topic>.canvas")]
         Notes[("topic folder/\n<Node Title>.md, drawings/\n(status: fleeting, then permanent)")]
-        Sanctuary[("05 - Fleeting/ (Omarchy Widget) | .git/ | .obsidian/\n[INVIOLABLE SANCTUARY — EXIT CODE 2]")]
+        Sanctuary[("Private folders | .git/ | .obsidian/\n[INVIOLABLE SANCTUARY — EXIT CODE 2]")]
     end
 
     subgraph AnkiLocal["Local Anki Desktop + AnkiConnect (127.0.0.1:8765)"]
@@ -78,7 +78,10 @@ mnemosyne/
 ├── README.md                                # Architecture, CLI reference, Vault & AnkiConnect guide
 ├── scripts/
 │   ├── mnemosyne.py                         # Zero-dependency Python 3.10+ deterministic engine
-│   └── dock.py                              # Study Dock that grades each answer with Claude
+│   ├── providers.py                         # How each AI is asked, and kept away from your files
+│   ├── meaning.py                           # Search by meaning, off until you turn it on
+│   ├── mnemosyne_storage.py                 # Progress data in SQLite or PostgreSQL, loaded only then
+│   └── dock.py                              # Study Dock in which an AI plans, teaches and grades
 ├── skills/
 │   ├── _shared/
 │   │   ├── pedagogy.md                      # Unconditional Truths, 3B1B Discovery, Binary-Search Probe, 8-Beat Loop
@@ -122,36 +125,69 @@ mnemosyne/
 8. **Tri-Modal Self-Verifying Visuals (`RN-08`):** Visual subagents cap render-and-inspect loops at 3 iterations: `mnemosyne-mermaid-maker` outputs native ```` ```mermaid ```` fences; `mnemosyne-svg-maker` outputs verified SVGs to `Mnemosyne/attachments/`; `mnemosyne-artifact-smith` outputs 100% offline CSP-locked HTML explorables to `Mnemosyne/attachments/`.
 9. **3-Way Spaced Repetition Sync (`RN-09`, `ASR-05`, `SEC-ANKI-01`):** Bi-directional synchronization across **Mnemosyne FSRS-4.5**, **`obsidian-spaced-repetition`** (`sync-sr`), and **AnkiConnect** (`sync-anki` on `http://127.0.0.1:8765`).
 10. **Inviolable Vault Sanctuary & Full Zettelkasten Graduation (`RN-10`, `CON-03`):**
-    - `VaultGate` enforces a hard block (`sys.exit(2)`) on `05 - Fleeting/` (with the Omarchy QuickNote widget), `.git/`, and `.obsidian/`.
+    - `VaultGate` enforces a hard block (`sys.exit(2)`) on your private folders, `.git/`, and `.obsidian/`.
     - Everything Mnemosyne writes for you is in one `Mnemosyne/` folder, with the Study Inbox in `Mnemosyne/Inbox/`. Study notes live in `<topic folder>/<Node Title>.md` and change from `status: fleeting` to `status: permanent` upon passing blind assessment (`score >= 3`) again on a later day than the first right answer.
 
 ---
 
-## 4. Obsidian Vault Setup, Sanctuary Partition & Zettelkasten Graduation
+## 4. Where Things Are Kept, Private Folders & Zettelkasten Graduation
 
-Mnemosyne resolves the canonical Obsidian Vault via `MNEMOSYNE_VAULT_PATH` (defaulting to `~/GoogleDrive/Obsidian/Vault` when present, or the repository submodule `./vault/Vault`):
+Nothing about your folders is built in. Choose them in the Study Dock (**Menu -> Where things are kept**) or on the command line:
 
 ```bash
-export MNEMOSYNE_VAULT_PATH="$HOME/GoogleDrive/Obsidian/Vault"
+python3 scripts/mnemosyne.py where                               # what is where
+python3 scripts/mnemosyne.py where --notes ~/Documents/Notes     # any folder; an Obsidian vault too
+python3 scripts/mnemosyne.py where --private Diary "Work/Clients" # never opened
+python3 scripts/mnemosyne.py where --data sqlite:////home/you/mnemosyne.db
+python3 scripts/mnemosyne.py where --data "postgresql://user:password@host/name"
+python3 scripts/mnemosyne.py where --data ""                     # back to files with your notes
+```
+
+| What | Where it can be |
+| :--- | :--- |
+| **Notes** | A folder you choose. They are Markdown files, so Obsidian is welcome and not needed. |
+| **Progress data** (schedules, answers, grades) | Files in `.mnemosyne/` inside the notes folder (default), files in another folder, a SQLite database, or PostgreSQL. PostgreSQL needs the `psycopg` 3 driver (`pip install 'psycopg[binary]'`); the rest needs nothing. |
+| **Private folders** | Listed by you. A name alone counts anywhere in the notes folder; a path counts where it says. |
+
+The choice is saved in `~/.config/mnemosyne/config.json`, readable by you only (a database address can hold a password). Data is copied to a new place and the old copy stays. `--vault`, `--state-dir` and the `MNEMOSYNE_VAULT_PATH`, `MNEMOSYNE_STATE_DIR`, `MNEMOSYNE_DATABASE_URL` variables win over the file for one run. An installation from before this (data in `99 - Meta/mnemosyne-state`) keeps its data, its main folder and its private `05 - Fleeting` folder; say where its notes folder is once, with `where --notes`.
+
+```bash
 python3 scripts/mnemosyne.py init
 python3 scripts/mnemosyne.py doctor
 ```
 
-| Vault Path | Role, Lifecycle Stage & Access Policy |
+### Search by Meaning
+
+It is **off** until you turn it on, in the dock or with `python3 scripts/meaning.py on`.
+
+| | |
 | :--- | :--- |
-| **`05 - Fleeting/`** | **INVIOLABLE SANCTUARY — Hard Exit Code `2` on any access attempt.** Reserved for the user's Omarchy QuickNote widget (`~/.config/omarchy/shell.json`) and private fleeting notes. |
-| **`Mnemosyne/Inbox/`** | **Study Inbox (`inbox add` / `inbox list`):** Raw study ideas, questions, and reading notes dropped by the user or CLI to be picked up by `/coach` and `/learn`. |
+| **What is read** | Every Markdown note in the notes folder, and the ideas of your topics. Not private folders, hidden folders, the progress data, links, or the notes that Mnemosyne wrote itself. |
+| **Model** | `bge-m3` in [ollama](https://ollama.com) by default, which knows many languages and runs on your computer (`ollama pull bge-m3`, about 1.2 GB). Or any API in the OpenAI format: then the text of your notes is sent to it. |
+| **Index** | A file in `~/.cache/mnemosyne/` (default), Qdrant (`--store http://127.0.0.1:6333`) or PostgreSQL with pgvector (`--store postgresql://...`, needs `psycopg`). |
+| **What the AI gets** | With a plan or a lesson request: the learned ideas and the passages of your notes that are close to it. This is true also when the model that compares texts runs on your computer. |
+| **Turning it off** | Deletes the index. |
+
+```bash
+python3 scripts/meaning.py on                 # asks the model something small first
+python3 scripts/meaning.py work               # brings the index up to date (the dock does this by itself)
+python3 scripts/meaning.py find "where does a container keep its data?"
+python3 scripts/meaning.py status
+python3 scripts/meaning.py off
+```
+
+| In the notes folder | Role |
+| :--- | :--- |
+| **Private folders**, **`.git/`**, **`.obsidian/`** | **Hard Exit Code `2` on any access attempt.** |
+| **`Mnemosyne/Inbox/`** | **Study Inbox (`inbox add` / `inbox list`):** Raw study ideas, questions, and reading notes dropped by you or the CLI to be picked up by `/coach` and `/learn`. |
 | **`<topic folder>/<Node Title>.md`** | **One note per learned idea:** the idea, its drawing, examples, the exercise and your own words. `status: fleeting` while you learn it (never pushed to Anki), `status: permanent` once remembered on a later day. |
 | **`<topic folder>/<Topic> MoC.md`** | Auto-synthesized Topic Maps of Content with Mermaid dependency graphs (`✅`, `🔄`, `🔒`) and `[[Wikilinks]]`. |
 | **`<topic folder>/drawings/<Node Title>.svg`** | The drawing of the lesson, shown in the note. |
-| **`<topic folder>/<Topic>.canvas`** | **Native Obsidian Canvas (RFC-002):** The same map as a canvas, with status badges (`✅`, `🔄`, `🔒`). An idea that you have not learned yet shows only its name. |
+| **`<topic folder>/<Topic>.canvas`** | **Obsidian Canvas (RFC-002):** The same map as a canvas, with status badges (`✅`, `🔄`, `🔒`). An idea that you have not learned yet shows only its name. |
 | **`Mnemosyne/Mnemosyne World Model.canvas`** | All topics in one canvas, only when you export it (`canvas --global`). |
-| **`99 - Meta/00 - Templates/`** | Read-only note templates. |
 | **`Mnemosyne/attachments/`** | Verified `.svg` diagrams, interactive `-explorable.html` files, and `report.html`. |
-| **`99 - Meta/mnemosyne-state/`** | Authoritative JSON/JSONL ledger (`learner-model.json`, `topics/*.json`, `receipts/*.jsonl`, `stash.jsonl`, `misconceptions.json`, `experiments.json`, `conflicts/`). |
-| **`.git/`**, **`.obsidian/`** | **INVIOLABLE SANCTUARY — Hard Exit Code `2` on any access attempt.** |
 
-**One folder for everything:** `Mnemosyne/` stands for the one folder that holds all notes. You choose the main folder it is in: the Study Dock asks at the start, **`Notes folder`** in its menu changes it, and so does `python3 scripts/mnemosyne.py home --main "02 - Areas"`. The folder moves with everything in it, also your own notes. Topics from before this folder existed are brought in. Only the learning data stays in `99 - Meta/mnemosyne-state/`.
+**One folder for everything:** `Mnemosyne/` stands for the one folder that holds all notes. You choose the folder it is in: the Study Dock asks at the start, **`Where things are kept`** in its menu changes it, and so does `python3 scripts/mnemosyne.py home --main "Study"`. The folder moves with everything in it, also your own notes. Topics from before this folder existed are brought in.
 
 `<topic folder>` is the `folder` of the topic, or `Mnemosyne/<Domain>/<Title>` when it has none. It holds the map, the canvas, one note per learned idea and `drawings/`. A note never moves: only its `status` changes.
 
@@ -223,7 +259,7 @@ Running `python3 scripts/mnemosyne.py sync-sr` (also invoked automatically befor
 ### Standard Exit Codes
 - **`0` (`OK`):** Command succeeded deterministically (including `sync-anki` graceful `skipped_offline` mode when Anki Desktop is closed).
 - **`1` (`Validation / State Error`):** Invalid DAG, cycle detected, rubric stem-mirroring, `stash_sha256` mismatch, invalid arguments, or `sync-anki --strict` when Anki is offline.
-- **`2` (`Security / Sanctuary / Air-Gap Violation`):** Attempted access to `05 - Fleeting/`, `.git/`, `.obsidian/`, path traversal outside Vault, non-loopback `--anki-url` (`SEC-ANKI-01`), or forbidden CSP/AST constructs.
+- **`2` (`Security / Sanctuary / Air-Gap Violation`):** Attempted access to a private folder, `.git/`, `.obsidian/`, path traversal outside the notes folder, non-loopback `--anki-url` (`SEC-ANKI-01`), or forbidden CSP/AST constructs.
 - **`3` (`Concurrency / Corrupted Markdown Conflict`):** `.mnemosyne.lock` timeout or malformed YAML frontmatter / mismatched `<!-- mnemosyne:start/end -->` markers on an existing target note (never clobbers user files).
 
 ### Command Summary
@@ -266,7 +302,7 @@ python3 scripts/mnemosyne.py synthesize [--topic <slug> | --all]
 # 7. Native Obsidian Canvas Knowledge Graph & Local Loopback Study Dock (RFC-002)
 python3 scripts/mnemosyne.py canvas [--dest "<vault folder>"] [--topic <slug>] [--global] [--all]
 python3 scripts/mnemosyne.py ui [--port 7654] [--topic <slug>] [--no-browser]
-python3 scripts/dock.py [--port 7654] [--no-browser] [--model sonnet]   # same dock, answers graded at once
+python3 scripts/dock.py [--port 7654] [--no-browser] [--model sonnet]   # same dock, with the AI you chose in the menu
 
 # 8. Coach Telemetry, Calibration Refit, Gold Audit & HTML Report
 python3 scripts/mnemosyne.py status [--topic <slug>]
@@ -290,7 +326,7 @@ This tutorial shows both **(A) how to use `mnemosyne` in your daily workflow** w
 ### Part A: Your Daily Study Playbook (Agent Skills + Obsidian + Anki)
 
 #### 1. Capture Study Ideas Anytime (`Study Inbox` vs. `QuickNotes`)
-- **Daily/Work QuickNotes (`05 - Fleeting/quicknotes/`):** Keep using your Omarchy top-bar QuickNote widget as usual. `mnemosyne` treats `05 - Fleeting/quicknotes/` as an inviolable sanctuary (Exit Code `2`) and will never read or touch it.
+- **Your private notes:** List their folders with `where --private`. `mnemosyne` never reads or touches them (Exit Code `2`).
 - **Study Inbox (`Mnemosyne/Inbox/`):** Whenever you encounter a concept, paper, algorithm, or bug you want to study later, drop a note in `Mnemosyne/Inbox/` inside Obsidian, or run:
   ```bash
   python3 $HOME/Code/mnemosyne/scripts/mnemosyne.py inbox add \
@@ -330,19 +366,33 @@ You can review due notes across three surfaces—all three stay bi-directionally
 #### 4. Desktop Study Dock & Native Obsidian Canvas (`python3 scripts/mnemosyne.py ui`)
 For an interactive desktop-class learning experience modeled after LearnHarness, run:
 ```bash
-python3 scripts/dock.py [--port 7654]          # Claude plans topics, teaches and grades in the page
+python3 scripts/dock.py [--port 7654]          # an AI plans topics, teaches and grades in the page
 python3 scripts/mnemosyne.py ui [--port 7654]  # fully offline, answers wait for /review
 ```
 This launches a zero-dependency, air-gapped local loopback companion (`127.0.0.1:7654`) with:
 - **One Zoomable Canvas:** All topics, one topic and one study card are the same page at different zoom levels. Scroll, pinch or drag to move, `Esc` to go one step out, and `/` to find an idea.
 - **A Graph Revealed by Progress:** You see what you have learned and what you can learn next. Ideas whose prerequisites are not done are empty outlines, and their titles are not sent to the page. The small bars on a learned idea show how strong its memory is, and a review that is due is red.
 - **Cards That Open Under the Mouse:** Point at an idea to read its question or claim. The cards around it make room, and the lines to what it builds on and what it opens light up.
-- **New Topics Are Planned in the Dock (`dock.py`):** Choose **`New topic`** in the menu, and write what you want to learn, what for, and what you know already. Claude plans 5 to 20 small ideas, puts them in order, chooses the folder in your vault, and writes a lesson with questions for each idea. The ideas are on the canvas after about 20 seconds, and you can start with the first one while the other lessons are written. If something stops it, the page says why and has a button to go on, and lessons that are missing are also written the next time you open the dock. No terminal command is needed.
-- **A New Idea Is a Lesson First:** It starts with a concrete problem and your own guess, then a hint, the idea with a drawing and examples, and one small exercise. The question comes last, from memory, and only this is graded. With `dock.py` Claude replies to your guess and your try. Without it the lesson's own hint and answer help you. **`I know this already`** skips to the question. Reviews have no lesson: there the remembering is the exercise.
+- **New Topics Are Planned in the Dock (`dock.py`):** Choose **`New topic`** in the menu, and write what you want to learn, what for, and what you know already. The AI plans 5 to 20 small ideas, puts them in order, chooses the folder in your notes, and writes a lesson with questions for each idea. The ideas are on the canvas after about 20 seconds, and you can start with the first one while the other lessons are written. If something stops it, the page says why and has a button to go on, and lessons that are missing are also written the next time you open the dock. No terminal command is needed.
+- **A New Idea Is a Lesson First:** It starts with a concrete problem and your own guess, then a hint, the idea with a drawing and examples, and one small exercise. The question comes last, from memory, and only this is graded. With `dock.py` the AI replies to your guess and your try. Without it the lesson's own hint and answer help you. **`I know this already`** skips to the question. Reviews have no lesson: there the remembering is the exercise.
 - **`Teach me this`:** After an answer that was not right, Claude teaches the part that was missing, and then you can try again.
 - **Study Inside the Graph:** **`Review`** and **`Learn`** (or `N`) take you to the next question. Write your answer, optionally **Think Out Loud** (typed or with **`Dictate`**), choose one of the 4 confidence levels, and commit with `Ctrl`+`Enter`. The claim is shown only after you commit.
-- **Graded Right After You Commit (`dock.py`):** The card turns yellow and a light runs around it while Claude grades, which takes a few seconds. Then it shows if you were right, what was missing, and the ideas it unlocked. You can go on studying meanwhile. An answer that was not right yet has a **`Try again`** button. If grading fails, the answer is kept, the card says why, and you can try again.
-- **How `dock.py` Grades:** It runs your installed `claude` command once per answer (and once per lesson when it plans a topic), so it needs internet and uses your Claude plan. Claude gets the blind envelope (question, claim, criteria and your answer) and the assessor's rules, with no tools and no other files. "I don't remember" is graded without Claude. The Obsidian notes follow each grade. The engine itself never starts other programs, and `mnemosyne.py ui` stays offline: there an answer waits until you run `/review`, and the open page notices the grade by itself.
+- **Graded Right After You Commit (`dock.py`):** The card turns yellow and a light runs around it while the AI grades, which takes a few seconds. Then it shows if you were right, what was missing, and the ideas it unlocked. You can go on studying meanwhile. An answer that was not right yet has a **`Try again`** button. If grading fails, the answer is kept, the card says why, and you can try again.
+- **How `dock.py` Grades:** It asks the chosen AI once per answer (and once per lesson when it plans a topic). The AI gets the blind envelope (question, claim, criteria and your answer) and the assessor's rules, with no tools and no other files. "I don't remember" is graded without an AI. The Obsidian notes follow each grade. The engine itself never starts other programs, and `mnemosyne.py ui` stays offline: there an answer waits until you run `/review`, and the open page notices the grade by itself.
+- **Choose Your AI:** **`AI`** in the menu picks who plans, teaches and grades. It asks the new one something small first, and changes only when it answers. Without a choice it is Claude Code.
+- **Choose Where Things Are Kept:** **`Where things are kept`** in the menu sets the notes folder, the folder inside it, where the progress data goes (files, SQLite or PostgreSQL) and which folders are private. It waits while the AI is working. See section 4.
+- **Search by Meaning (off until you turn it on):** **`Search by meaning`** in the menu. New plans build on what you learned in other topics, lessons are written with passages of your own notes in view (the lesson names them), and learned ideas that are easy to mix up link to each other and are reviewed one after the other. See section 4.
+
+  | Choice | Needs | What you write goes to |
+  | :--- | :--- | :--- |
+  | Claude Code | the `claude` command, signed in | Anthropic |
+  | Antigravity | the `agy` command, signed in | Google; it also keeps each conversation on your computer |
+  | Codex | the `codex` command, signed in | OpenAI |
+  | Claude API | an API key | Anthropic |
+  | Another API (OpenAI format) | an address and a model name, and a key for a service elsewhere | that address; with Ollama it stays on your computer |
+
+  Your answers are part of what the AI reads, so a command-line tool is only offered when it can be kept away from your files: Claude Code runs without tools, `agy` with its tools denied and a hook that refuses each one, `codex` without its shell and read-only. The choice and the keys are saved in `~/.config/mnemosyne/ai.json`, readable only by you, never in the vault or the repository. A saved key is sent only to the address it was entered for. Small models grade badly: a 3B model in Ollama marked right answers down, and grades decide what you review.
+
 - **Look:** Modelled on [continuous-ui](https://github.com/chuanqisun/continuous-ui) by Sun Chuanqi (MIT). The fonts, Space Grotesk and IBM Plex Mono (OFL), are in `assets/fonts/`, so the page still works offline.
 - **Closed to Other Websites:** The dock answers only its own page and command line tools on this computer. A website that is open in the same browser can neither read your study data nor save answers.
 - **Native Obsidian Canvas:** Choose **`Export to an Obsidian canvas`** in the menu or run `python3 scripts/mnemosyne.py canvas` to compile interactive `.canvas` visual knowledge graphs directly into `<topic folder>/<Topic>.canvas`.
@@ -350,11 +400,11 @@ This launches a zero-dependency, air-gapped local loopback companion (`127.0.0.1
 #### 5. Deep Learning Session (`25–45 min` — `/learn` & `/visualize`)
 When you want to learn a new topic or advance on an existing curriculum:
 
-1. **Start `/learn`** (or create the topic in the Study Dock, where Claude plans it for you)**:**
+1. **Start `/learn`** (or create the topic in the Study Dock, where the AI plans it for you)**:**
    Tell the agent:
    > `/learn "Storage Engines: B+Trees vs LSM-Trees"`
 2. **Curriculum DAG & Binary-Search Frontier Probing:**
-   - `mnemosyne-curriculum-architect` builds a first-principles DAG (`99 - Meta/mnemosyne-state/topics/storage-engines.json`) and generates `Mnemosyne/<Domain>/Storage Engines/Storage Engines MoC.md`.
+   - `mnemosyne-curriculum-architect` builds a first-principles DAG (`topics/storage-engines.json` in the progress data) and generates `Mnemosyne/<Domain>/Storage Engines/Storage Engines MoC.md`.
    - If the topic has prerequisites, `mnemosyne` runs **binary-search probing** (`next --frontier-of <target>`): pass a probe in the middle of the chain and all earlier prerequisites are auto-credited; miss it and it narrows down to the exact gap in $\le \lceil \log_2 N \rceil + 2$ questions.
 3. **3Blue1Brown Motivated Discovery & Visuals (`/visualize`):**
    - You experience the concrete problem first (*Pain before Pill*), derive the pattern on a small concrete case, and state the **Unconditional Truth**.

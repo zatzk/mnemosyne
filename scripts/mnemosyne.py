@@ -31,6 +31,7 @@ from pathlib import Path
 import random
 import re
 import shlex
+import shutil
 import statistics
 import sys
 import tempfile
@@ -51,6 +52,7 @@ ENGINE_VERSION = "1.0.0"
 SCHEMA_VERSION = 1
 
 ALLOWED_STDLIB_IMPORTS: Tuple[str, ...] = (
+    "mnemosyne_storage",  # not stdlib: the database ledger next to this file, loaded only when one is configured
     "argparse",
     "ast",
     "base64",
@@ -67,6 +69,7 @@ ALLOWED_STDLIB_IMPORTS: Tuple[str, ...] = (
     "random",
     "re",
     "shlex",
+    "shutil",
     "statistics",
     "sys",
     "tempfile",
@@ -131,8 +134,12 @@ class ValidationError(MnemosyneError):
     exit_code = ExitCode.VALIDATION_ERROR
 
 
+class StorageError(MnemosyneError):
+    """Exit code 1: the database could not be used."""
+
+
 class SanctuaryViolationError(MnemosyneError):
-    """Exit code 2: Sanctuary violation (05 - Fleeting, .git, .obsidian, traversal, allowlist)."""
+    """Exit code 2: Sanctuary violation (private folder, .git, .obsidian, traversal, allowlist)."""
 
     exit_code = ExitCode.SANCTUARY_VIOLATION
 
@@ -477,25 +484,14 @@ def parse_iso_date(s: Any) -> Optional[date]:
 # ==============================================================================
 
 _SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-_SANCTUARY_PARTS = frozenset({"05 - fleeting", ".git", ".obsidian"})
+_SANCTUARY_PARTS = frozenset({".git", ".obsidian"})  # never opened, whatever is configured
 _ILLEGAL_FILENAME_CHARS_RE = re.compile(r'[/\\:*?"<>|\x00-\x1f]')
 
-WRITE_ALLOWLIST_PREFIXES: Tuple[str, ...] = (
-    "00 - Maps of Content",
-    "02 - Areas",
-    "04 - Permanent",
-    "99 - Meta/attachments",
-    "99 - Meta/mnemosyne-state",
-)
-
-READ_ALLOWLIST_PREFIXES: Tuple[str, ...] = (
-    "00 - Maps of Content",
-    "02 - Areas",
-    "04 - Permanent",
-    "99 - Meta/attachments",
-    "99 - Meta/mnemosyne-state",
-    "99 - Meta/00 - Templates",
-)
+DATA_IN_NOTES = ".mnemosyne"   # where the progress data goes when nothing else is chosen
+# An installation from before `where`: its data is found in the notes folder, and what it relied on stays
+EARLIER_DATA = "99 - Meta/mnemosyne-state"
+EARLIER_PRIVATE: Tuple[str, ...] = ("05 - Fleeting",)
+EARLIER_TOPICS: Tuple[str, ...] = ("02 - Areas", "04 - Permanent")  # topics lived here before the Mnemosyne folder
 
 REQUIRED_CSP_DIRECTIVES: Tuple[str, ...] = (
     "default-src 'none'",
@@ -504,74 +500,136 @@ REQUIRED_CSP_DIRECTIVES: Tuple[str, ...] = (
 
 
 HOME_NAME = "Mnemosyne"
-DEFAULT_MAIN_FOLDER = "02 - Areas"
+DEFAULT_MAIN_FOLDER = ""
 
 
 def home_in(main: str) -> str:
-    """`02 - Areas` gives `02 - Areas/Mnemosyne`; an empty text is the top of the vault."""
+    """`Study` gives `Study/Mnemosyne`; an empty text is the top of the notes folder."""
     return f"{main}/{HOME_NAME}" if main else HOME_NAME
 
 
-class VaultGate:
-    """Single security boundary enforcing Sanctuary exclusions (Exit Code 2) and path containment."""
+class Places:
+    """
+    Where this installation keeps things, in `~/.config/mnemosyne/config.json`: `notes` (a folder), `data`
+    (a folder or a database URL) and `private` (folders in the notes folder that are never opened).
+    A flag or an environment variable wins over the file, and nothing in it is required.
+    """
 
-    DEFAULT_HOST_VAULT = Path("~/GoogleDrive/Obsidian/Vault").expanduser()
+    @staticmethod
+    def file() -> Path:
+        folder = os.environ.get("MNEMOSYNE_CONFIG_DIR")
+        if not folder:
+            folder = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "mnemosyne")
+        return Path(folder) / "config.json"
+
+    @classmethod
+    def read(cls) -> Dict[str, Any]:
+        try:
+            data = json.loads(cls.file().read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError) as exc:
+            # Going on without it could open a folder that was meant to stay private
+            raise ValidationError(f"Cannot read the config file {str(cls.file())!r}: {exc}") from exc
+        return data if isinstance(data, dict) else {}
+
+    @classmethod
+    def write(cls, values: Dict[str, Any]) -> None:
+        target = cls.file()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        # mkstemp creates the file readable by its owner only: a database URL can hold a password
+        fd, tmp_path = tempfile.mkstemp(dir=str(target.parent), prefix=".mnemosyne_tmp_")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(json.dumps(values, indent=2, ensure_ascii=False) + "\n")
+        os.replace(tmp_path, str(target))
+
+    @staticmethod
+    def is_url(data: str) -> bool:
+        return "://" in data
+
+    @staticmethod
+    def default_notes() -> Path:
+        documents = Path("~/Documents").expanduser()
+        return documents if documents.is_dir() else Path("~").expanduser()
+
+
+class VaultGate:
+    """
+    Single security boundary. Nothing in `.git`, `.obsidian` or a private folder is opened (Exit Code 2).
+    In the notes folder, everything else may be read, and only the Mnemosyne folder and the data folder
+    are written.
+    """
 
     def __init__(
         self,
         vault_override: Optional[Union[str, Path]] = None,
         state_override: Optional[Union[str, Path]] = None,
         repo_root: Optional[Path] = None,
+        private: Optional[Sequence[str]] = None,
+        config: Optional[Dict[str, Any]] = None,
     ) -> None:
         self.repo_root = (repo_root or Path(__file__).resolve().parent.parent).resolve()
-        self.vault_root, self.is_canonical_vault = self._resolve_vault(vault_override)
-        self.home = ""  # the Mnemosyne folder in the vault, set by StateStore.home()
-        self.state_dir, self.mirror_state_dir = self._resolve_state_dirs(state_override)
+        self.config = Places.read() if config is None else config
+        notes = vault_override or os.environ.get("MNEMOSYNE_VAULT_PATH")
+        state = state_override or os.environ.get("MNEMOSYNE_STATE_DIR")
+        database = os.environ.get("MNEMOSYNE_DATABASE_URL")
+        self.given = bool(notes or state or database)  # folders from outside the config file
+        configured = self.config.get("notes")
+        self.vault_root = self._folder(notes or configured or Places.default_notes())
+        self.home = HOME_NAME  # StateStore.home() knows the main folder
+        self.private: Tuple[str, ...] = ()
+        self.earlier = (self.vault_root / EARLIER_DATA / "learner-model.json").is_file()
+        self.old_roots = EARLIER_TOPICS if self.earlier else ()
+        configured_here = bool(configured) and self._folder(configured) == self.vault_root
+        wanted = list(private if private is not None else self.config.get("private") or ())
+        if self.earlier and private is None and not (configured_here and "private" in self.config):
+            wanted += [p for p in EARLIER_PRIVATE if p not in wanted]  # until a list is chosen
+        self.private = tuple(str(p).strip().strip("/") for p in wanted if str(p).strip().strip("/"))
 
-    def _resolve_vault(self, vault_override: Optional[Union[str, Path]]) -> Tuple[Path, bool]:
-        raw_override = vault_override or os.environ.get("MNEMOSYNE_VAULT_PATH")
-        if raw_override:
-            p = Path(str(raw_override)).expanduser()
-            self._check_parts_for_sanctuary(p)
-            resolved = p.resolve(strict=False)
-            self._check_parts_for_sanctuary(resolved)
-            if (resolved / "Vault" / "00 - Maps of Content").is_dir():
-                resolved = (resolved / "Vault").resolve(strict=False)
-            is_canon = resolved == self.DEFAULT_HOST_VAULT.resolve(strict=False) or (
-                resolved == (self.repo_root / "vault" / "Vault").resolve(strict=False)
+        # The data of the config file belongs to the notes folder of the config file, not to another one
+        data = None
+        if not notes or configured_here:
+            data = self.config.get("data")
+        self.database: Optional[str] = None
+        if database and not state_override:
+            self.database = database
+        elif data and not state:
+            if Places.is_url(data):
+                self.database = data
+            else:
+                state = data
+        self.state_dir = self._folder(state) if state else (
+            self.vault_root / (EARLIER_DATA if self.earlier else DATA_IN_NOTES)
+        ).resolve(strict=False)
+        self._check_private(self.vault_root)
+        self._check_private(self.state_dir)
+
+    def _folder(self, raw: Union[str, Path]) -> Path:
+        path = Path(str(raw)).expanduser()
+        self._check_parts_for_sanctuary(path)
+        resolved = path.resolve(strict=False)
+        self._check_parts_for_sanctuary(resolved)
+        return resolved
+
+    def is_private(self, path_obj: Union[str, Path]) -> Optional[str]:
+        """The private folder that the path is in, or None. A single name counts wherever it stands."""
+        path = Path(path_obj)
+        root = getattr(self, "vault_root", None)
+        inside = root is not None and path.is_absolute() and self._is_subpath(path, root)
+        parts = [self._normalize_part(p) for p in (path.relative_to(root) if inside else path).parts]
+        for entry in self.private:
+            wanted = [self._normalize_part(p) for p in entry.split("/") if p]
+            if (wanted[0] in parts if len(wanted) == 1 else (inside or not path.is_absolute()) and parts[: len(wanted)] == wanted):
+                return entry
+        return None
+
+    def _check_private(self, path_obj: Path) -> None:
+        entry = self.is_private(path_obj)
+        if entry:
+            raise SanctuaryViolationError(
+                f"PRIVATE FOLDER: {entry!r} is never opened (Exit Code 2).",
+                details={"violating_path": str(path_obj), "component": entry},
             )
-            return resolved, is_canon
-
-        # Priority 2: ~/GoogleDrive/Obsidian/Vault
-        host_vault = self.DEFAULT_HOST_VAULT
-        if (host_vault / "Vault" / "00 - Maps of Content").is_dir():
-            return (host_vault / "Vault").resolve(strict=False), True
-        if host_vault.is_dir():
-            return host_vault.resolve(strict=False), True
-
-        # Priority 3: <repo>/vault/Vault
-        sub_vault = self.repo_root / "vault" / "Vault"
-        if sub_vault.is_dir():
-            return sub_vault.resolve(strict=False), True
-
-        return (self.repo_root / "vault" / "Vault").resolve(strict=False), False
-
-    def _resolve_state_dirs(
-        self, state_override: Optional[Union[str, Path]]
-    ) -> Tuple[Path, Optional[Path]]:
-        raw_state = state_override or os.environ.get("MNEMOSYNE_STATE_DIR")
-        if raw_state:
-            sp = Path(str(raw_state)).expanduser()
-            self._check_parts_for_sanctuary(sp)
-            resolved_sp = sp.resolve(strict=False)
-            self._check_parts_for_sanctuary(resolved_sp)
-            return resolved_sp, None
-
-        canon_state = self.vault_root / "99 - Meta" / "mnemosyne-state"
-        mirror_dir: Optional[Path] = None
-        if self.is_canonical_vault:
-            mirror_dir = (self.repo_root / "state").resolve(strict=False)
-        return canon_state, mirror_dir
 
     @staticmethod
     def _normalize_part(part: str) -> str:
@@ -579,15 +637,8 @@ class VaultGate:
 
     @classmethod
     def _check_parts_for_sanctuary(cls, path_obj: Path) -> None:
-        parts = path_obj.parts
-        for part in parts:
-            norm = cls._normalize_part(part)
-            if norm in (".git", ".obsidian"):
-                raise SanctuaryViolationError(
-                    f"SANCTUARY VIOLATION: Access to {part!r} is strictly forbidden (Exit Code 2).",
-                    details={"violating_path": str(path_obj), "component": part},
-                )
-            if norm == "05 - fleeting":
+        for part in path_obj.parts:
+            if cls._normalize_part(part) in _SANCTUARY_PARTS:
                 raise SanctuaryViolationError(
                     f"SANCTUARY VIOLATION: Access to {part!r} is strictly forbidden (Exit Code 2).",
                     details={"violating_path": str(path_obj), "component": part},
@@ -601,16 +652,18 @@ class VaultGate:
             return False
 
     def _enforce_vault_allowlist(self, resolved_target: Path, mode: str) -> None:
-        rel = resolved_target.relative_to(self.vault_root)
-        rel_posix = rel.as_posix()
-        allowed = WRITE_ALLOWLIST_PREFIXES if mode == "w" else READ_ALLOWLIST_PREFIXES
-        if self.home:
-            allowed = (*allowed, self.home)
+        """What is not private may be read. Written is only what belongs to Mnemosyne."""
+        if mode != "w":
+            return
+        rel_posix = resolved_target.relative_to(self.vault_root).as_posix()
+        allowed = [self.home, *self.old_roots]
+        if self.state_dir != self.vault_root and self._is_subpath(self.state_dir, self.vault_root):
+            allowed.append(self.state_dir.relative_to(self.vault_root).as_posix())
         for prefix in allowed:
             if rel_posix == prefix or rel_posix.startswith(prefix + "/"):
                 return
         raise SanctuaryViolationError(
-            f"VAULT ALLOWLIST VIOLATION: {mode.upper()} operation on {rel_posix!r} is outside allowlisted vault directories.",
+            f"VAULT ALLOWLIST VIOLATION: {mode.upper()} operation on {rel_posix!r} is outside the Mnemosyne folder.",
             details={"path": str(resolved_target), "relative": rel_posix, "mode": mode},
         )
 
@@ -625,10 +678,10 @@ class VaultGate:
         """
         Inspects lexical and resolved canonical path components.
         Raises SanctuaryViolationError (Exit Code 2) on:
-          - Any component matching '05 - Fleeting', '.git', or '.obsidian'
+          - Any component matching '.git' or '.obsidian', or inside a private folder
           - Any '..' traversal component
           - Symlink escapes out of vault_root when targeting vault paths
-          - Reads/writes inside vault_root outside the explicit allowlists
+          - Writes inside vault_root outside the Mnemosyne folder and the data folder
         """
         if not isinstance(target_path, (str, Path)) or not str(target_path).strip():
             raise ValidationError("Empty or invalid file path.")
@@ -643,6 +696,7 @@ class VaultGate:
                 details={"path": raw_str},
             )
         self._check_parts_for_sanctuary(lexical)
+        self._check_private(lexical)
 
         # If relative and require_in_vault, anchor to vault_root
         if not lexical.is_absolute() and require_in_vault:
@@ -655,9 +709,11 @@ class VaultGate:
                 f"PATH TRAVERSAL BLOCKED: '..' component in candidate path {str(candidate)!r}."
             )
         self._check_parts_for_sanctuary(candidate)
+        self._check_private(candidate)
 
         resolved = candidate.resolve(strict=False)
         self._check_parts_for_sanctuary(resolved)
+        self._check_private(resolved)
 
         # Check symlink escape if the lexical candidate was inside vault_root
         abs_candidate = Path(os.path.abspath(str(candidate)))
@@ -679,9 +735,6 @@ class VaultGate:
             return resolved
 
         if self._is_subpath(resolved, self.state_dir):
-            return resolved
-
-        if self.mirror_state_dir and self._is_subpath(resolved, self.mirror_state_dir):
             return resolved
 
         if allow_external_io:
@@ -947,17 +1000,27 @@ class LockMgr:
 
 class StateStore:
     """
-    Crash-safe atomic I/O (.mnemosyne_tmp_* + fsync + os.replace), passive mirror sync,
-    JSON corruption quarantine, and OCC conflict snapshotting.
+    The progress data: files in the data folder (crash-safe atomic I/O, corruption quarantine, conflict
+    snapshots), or a database. Notes are always files.
     """
 
     def __init__(self, gate: VaultGate, lock_timeout_s: float = LOCK_TIMEOUT_S) -> None:
         self.gate = gate
         self.state_dir = gate.state_dir
-        self.mirror_dir = gate.mirror_state_dir
         self.lock_timeout_s = lock_timeout_s
+        self.db: Any = None
+        if gate.database:
+            import mnemosyne_storage
 
-    def lock(self) -> LockMgr:
+            self.db = mnemosyne_storage.open_ledger(
+                gate.database, "default", error=StorageError, busy_error=ConcurrencyOrCorruptionError,
+                lock_timeout_s=lock_timeout_s,
+            )
+        self.home()
+
+    def lock(self) -> Any:
+        if self.db:
+            return self.db.lock()
         return LockMgr(self.state_dir / ".mnemosyne.lock", timeout_s=self.lock_timeout_s)
 
     @staticmethod
@@ -1039,17 +1102,6 @@ class StateStore:
             raise
         return resolved
 
-    def _mirror_if_needed(self, rel_parts: Sequence[str], content: str) -> None:
-        if self.mirror_dir is None:
-            return
-        try:
-            mirror_target = self.mirror_dir.joinpath(*rel_parts)
-            if mirror_target.resolve(strict=False) == self.state_dir.joinpath(*rel_parts).resolve(strict=False):
-                return
-            self.atomic_write_text(mirror_target, content)
-        except OSError:
-            pass
-
     def state_path(self, *parts: str) -> Path:
         return self.state_dir.joinpath(*parts)
 
@@ -1063,23 +1115,23 @@ class StateStore:
         except OSError:
             return None
 
+    def has(self, *rel_parts: str) -> bool:
+        if self.db:
+            return bool(self.db.has("/".join(rel_parts)))
+        return self.state_path(*rel_parts).exists()
+
     def read_json(
         self,
         *rel_parts: str,
         default: Any = None,
         quarantine: bool = True,
     ) -> Any:
+        if self.db:
+            data = self.db.read_doc("/".join(rel_parts))
+            return default if data is None else data
         target = self.gate.validate_path(self.state_path(*rel_parts), mode="r")
         if not target.exists():
-            # Fallback to passive mirror if canonical does not exist yet
-            if self.mirror_dir is not None:
-                m_target = self.mirror_dir.joinpath(*rel_parts)
-                if m_target.exists():
-                    target = m_target
-                else:
-                    return default
-            else:
-                return default
+            return default
         try:
             raw = target.read_text(encoding="utf-8")
             return json.loads(raw)
@@ -1091,23 +1143,18 @@ class StateStore:
             return default
 
     def write_json(self, obj: Any, *rel_parts: str) -> Path:
+        if self.db:
+            self.db.write_doc("/".join(rel_parts), obj)
+            return self.state_path(*rel_parts)
         text = json.dumps(obj, indent=2, ensure_ascii=False) + "\n"
-        target = self.state_path(*rel_parts)
-        written = self.atomic_write_text(target, text)
-        self._mirror_if_needed(rel_parts, text)
-        return written
+        return self.atomic_write_text(self.state_path(*rel_parts), text)
 
     def read_jsonl(self, *rel_parts: str) -> List[Dict[str, Any]]:
+        if self.db:
+            return self.db.read_log("/".join(rel_parts))
         target = self.gate.validate_path(self.state_path(*rel_parts), mode="r")
         if not target.exists():
-            if self.mirror_dir is not None:
-                m_target = self.mirror_dir.joinpath(*rel_parts)
-                if m_target.exists():
-                    target = m_target
-                else:
-                    return []
-            else:
-                return []
+            return []
         rows: List[Dict[str, Any]] = []
         try:
             for line in target.read_text(encoding="utf-8").splitlines():
@@ -1125,17 +1172,87 @@ class StateStore:
         return rows
 
     def write_jsonl(self, rows: Iterable[Dict[str, Any]], *rel_parts: str) -> Path:
+        if self.db:
+            self.db.write_log("/".join(rel_parts), list(rows))
+            return self.state_path(*rel_parts)
         lines = [json.dumps(r, ensure_ascii=False) for r in rows]
         text = ("\n".join(lines) + "\n") if lines else ""
-        target = self.state_path(*rel_parts)
-        written = self.atomic_write_text(target, text)
-        self._mirror_if_needed(rel_parts, text)
-        return written
+        return self.atomic_write_text(self.state_path(*rel_parts), text)
 
     def append_jsonl(self, row: Dict[str, Any], *rel_parts: str) -> Path:
         existing = self.read_jsonl(*rel_parts)
         existing.append(row)
         return self.write_jsonl(existing, *rel_parts)
+
+    def names(self, folder: str, suffix: str) -> List[str]:
+        """The stored names in `folder` that end in `suffix`, without it."""
+        if self.db:
+            start = f"{folder}/"
+            return sorted(n[len(start):-len(suffix)] for n in self.db.names() if n.startswith(start) and n.endswith(suffix))
+        where = self.state_path(folder)
+        if not where.is_dir():
+            return []
+        return sorted(p.name[:-len(suffix)] for p in where.iterdir() if p.is_file() and p.name.endswith(suffix) and not p.name.startswith("."))
+
+    def everything(self) -> Dict[str, Any]:
+        """All of the progress data by name, to move it somewhere else."""
+        if self.db:
+            names = self.db.names()
+        else:
+            names = [p.relative_to(self.state_dir).as_posix() for p in sorted(self.state_dir.rglob("*"))
+                     if p.is_file() and p.suffix in (".json", ".jsonl", ".md") and not p.name.startswith(".")]
+        out: Dict[str, Any] = {}
+        for name in names:
+            parts = name.split("/")
+            if name.endswith(".jsonl"):
+                out[name] = self.read_jsonl(*parts)
+            elif name.endswith(".json"):
+                value = self.read_json(*parts, quarantine=False)
+                if value is None:
+                    raise ConcurrencyOrCorruptionError(f"{name} cannot be read. Run 'doctor --repair' first.")
+                out[name] = value
+            elif not self.db:
+                out[name] = self.state_path(*parts).read_text(encoding="utf-8")
+        return out
+
+    def put(self, everything: Dict[str, Any]) -> None:
+        with self.lock():
+            for name, value in everything.items():
+                parts = name.split("/")
+                if name.endswith(".jsonl"):
+                    self.write_jsonl(value, *parts)
+                elif name.endswith(".json"):
+                    self.write_json(value, *parts)
+                elif not self.db:
+                    self.atomic_write_text(self.state_path(*parts), value)
+
+    def forget(self, names: Iterable[str]) -> None:
+        """Takes entries out of a copy that is about to be replaced. Conflict copies are the learner's own words and stay."""
+        for name in names:
+            if not name.endswith((".json", ".jsonl")):
+                continue
+            if self.db:
+                if name.endswith(".jsonl"):
+                    self.db.write_log(name, [])
+                else:
+                    self.db.forget_doc(name)
+            else:
+                self.gate.validate_path(self.state_path(*name.split("/")), mode="w").unlink()
+
+    def stamp(self) -> List[str]:
+        """Changes when a topic or the stash changes."""
+        if self.db:
+            return [f"{slug}:{json.dumps(self.read_json('topics', f'{slug}.json'), sort_keys=True)}" for slug in self.names("topics", ".json")] + [
+                json.dumps(self.read_jsonl("stash.jsonl"), sort_keys=True)]
+        topics = self.state_path("topics")
+        out = []
+        for p in (sorted(topics.glob("*.json")) if topics.is_dir() else []) + [self.state_path("stash.jsonl")]:
+            try:
+                st = p.stat()
+                out.append(f"{p.name}:{st.st_mtime_ns}:{st.st_size}")
+            except OSError:
+                continue
+        return out
 
     def home(self) -> str:
         """
@@ -1145,17 +1262,21 @@ class StateStore:
         raw = self.read_json("learner-model.json", quarantine=False)
         settings = raw.get("settings") if isinstance(raw, dict) else None
         main = settings.get("main_folder") if isinstance(settings, dict) else None
-        self.gate.home = home_in(main if isinstance(main, str) else DEFAULT_MAIN_FOLDER)
+        self.gate.home = home_in(main if isinstance(main, str) else self.default_main())
         return self.gate.home
+
+    def default_main(self) -> str:
+        return EARLIER_TOPICS[0] if self.gate.earlier else DEFAULT_MAIN_FOLDER
 
     def ensure_initialized(self) -> Dict[str, Any]:
         with self.lock():
-            for subdir in ("topics", "receipts", "conflicts"):
-                self.state_path(subdir).mkdir(parents=True, exist_ok=True)
-                if self.mirror_dir is not None:
-                    (self.mirror_dir / subdir).mkdir(parents=True, exist_ok=True)
+            if self.db:
+                self.db.prepare()
+            else:
+                for subdir in ("topics", "receipts", "conflicts"):
+                    self.state_path(subdir).mkdir(parents=True, exist_ok=True)
             model = self.load_learner_model(persist=True)
-            if not self.state_path("stash.jsonl").exists():
+            if not self.has("stash.jsonl"):
                 self.write_jsonl([], "stash.jsonl")
             if self.read_json("misconceptions.json", quarantine=False) is None:
                 self.write_json([], "misconceptions.json")
@@ -1181,26 +1302,11 @@ class StateStore:
         return model
 
     def list_topic_slugs(self) -> List[str]:
-        t_dir = self.state_path("topics")
-        slugs: Set[str] = set()
-        if t_dir.is_dir():
-            for p in t_dir.iterdir():
-                if p.is_file() and p.name.endswith(".json") and not p.name.startswith("."):
-                    stem = p.name[:-5]
-                    if _SLUG_RE.match(stem):
-                        slugs.add(stem)
-        if self.mirror_dir is not None and (self.mirror_dir / "topics").is_dir():
-            for p in (self.mirror_dir / "topics").iterdir():
-                if p.is_file() and p.name.endswith(".json") and not p.name.startswith("."):
-                    stem = p.name[:-5]
-                    if _SLUG_RE.match(stem):
-                        slugs.add(stem)
-        return sorted(slugs)
+        return [stem for stem in self.names("topics", ".json") if _SLUG_RE.match(stem)]
 
     def load_topic(self, slug: str) -> Dict[str, Any]:
         self.gate.validate_slug(slug, "topic")
-        t_path = self.state_path("topics", f"{slug}.json")
-        existed = t_path.exists()
+        existed = self.has("topics", f"{slug}.json")
         data = self.read_json("topics", f"{slug}.json")
         if data is None:
             if existed:
@@ -1221,10 +1327,14 @@ class StateStore:
     def snapshot_conflict(self, slug: str, node_id: str, existing_content: str) -> str:
         ts_compact = current_iso_timestamp().replace("-", "").replace(":", "")
         fname = f"{slug}--{node_id}--{ts_compact}.md"
-        rel = ("conflicts", fname)
-        self.atomic_write_text(self.state_path(*rel), existing_content)
-        self._mirror_if_needed(rel, existing_content)
-        return f"99 - Meta/mnemosyne-state/conflicts/{fname}"
+        if self.db:
+            # The learner's own words stay a file that they can open
+            target = f"{self.gate.home}/Conflicts/{fname}"
+            self.atomic_write_text(self.gate.vault_root / target, existing_content, require_in_vault=True)
+            return target
+        written = self.atomic_write_text(self.state_path("conflicts", fname), existing_content)
+        root = self.gate.vault_root
+        return written.relative_to(root).as_posix() if written.is_relative_to(root) else str(written)
 
 
 # ==============================================================================
@@ -1232,9 +1342,6 @@ class StateStore:
 # ==============================================================================
 
 NODE_KINDS_ALLOWED: Tuple[str, ...] = ("concept", "procedure", "fact")
-OLD_ROOTS: Tuple[str, ...] = ("02 - Areas", "04 - Permanent")  # topics lived here before the Mnemosyne folder
-
-
 def topic_place(topic: Dict[str, Any]) -> str:
     """The place of a topic inside the Mnemosyne folder: its `folder`, else `<Domain>/<Title>`."""
     clean = VaultGate.sanitize_title
@@ -1242,10 +1349,11 @@ def topic_place(topic: Dict[str, Any]) -> str:
     if not own:
         return f"{clean(topic.get('domain') or 'General')}/{clean(topic.get('title') or topic['slug'])}"
     parts = str(own).split("/")
-    if parts[0].lower() in [root.lower() for root in OLD_ROOTS]:
+    if parts[0].lower() in [root.lower() for root in EARLIER_TOPICS]:
         parts = parts[1:]
-    if parts and parts[0].lower() == HOME_NAME.lower():
-        parts = parts[1:]
+    lowered = [part.lower() for part in parts]
+    if HOME_NAME.lower() in lowered[:-1]:  # a path that was given from the top of the notes folder
+        parts = parts[lowered.index(HOME_NAME.lower()) + 1:]
     return "/".join(parts)
 
 
@@ -1283,7 +1391,7 @@ def bring_home(store: "StateStore", topic: Dict[str, Any], before: Optional[Dict
     """
     home, was = store.home(), before or topic
     names = [VaultGate.sanitize_title(t.get("title") or t["slug"]) for t in (was, topic)]
-    for root in (*OLD_ROOTS, home):
+    for root in (*store.gate.old_roots, home):
         for end in (" MoC.md", ".canvas"):
             old, new = (
                 store.gate.validate_path(store.gate.vault_root / folder / f"{name}{end}", mode="w", require_in_vault=True)
@@ -4773,11 +4881,7 @@ class AnkiBridge:
                                 b64_data = base64.b64encode(abs_art.read_bytes()).decode("ascii")
                                 self.rpc("storeMediaFile", filename=media_filename, data=b64_data)
 
-                    vault_name = store.gate.vault_root.name
-                    obsidian_uri = (
-                        f"obsidian://open?vault={urllib.parse.quote(vault_name, safe='')}"
-                        f"&file={urllib.parse.quote(note_rel_path, safe='')}"
-                    )
+                    obsidian_uri = obsidian_link(store, note_rel_path) or ""
                     last_sid = str(
                         nd.get("last_sid")
                         or (latest_rec or {}).get("sid")
@@ -4910,14 +5014,9 @@ def _read_payload_input(
 
 def _collect_all_receipts(store: StateStore, topic_filter: Optional[str] = None) -> List[Dict[str, Any]]:
     slugs = [topic_filter] if topic_filter else store.list_topic_slugs()
-    # Also scan receipts dir directly
-    r_dir = store.state_path("receipts")
-    if not topic_filter and r_dir.is_dir():
-        for f in sorted(r_dir.iterdir()):
-            if f.is_file() and f.name.endswith(".jsonl"):
-                s = f.name[:-6]
-                if _SLUG_RE.match(s) and s not in slugs:
-                    slugs.append(s)
+    # Receipts whose topic is gone count too
+    if not topic_filter:
+        slugs += [s for s in store.names("receipts", ".jsonl") if _SLUG_RE.match(s) and s not in slugs]
     out: List[Dict[str, Any]] = []
     for s in slugs:
         out.extend(store.read_jsonl("receipts", f"{s}.jsonl"))
@@ -4934,7 +5033,7 @@ def cmd_init(store: StateStore, _args: argparse.Namespace) -> Dict[str, Any]:
         "ok": True,
         "vault_root": str(store.gate.vault_root),
         "state_dir": str(store.state_dir),
-        "mirror_state_dir": str(store.mirror_dir) if store.mirror_dir else None,
+        "data": describe_places(store)["data"],
         "engine_version": ENGINE_VERSION,
         "schema": model.get("schema", SCHEMA_VERSION),
     }
@@ -4959,8 +5058,7 @@ def cmd_validate_dag(store: StateStore, args: argparse.Namespace) -> Dict[str, A
     if not dry_run:
         with store.lock():
             store.ensure_initialized()
-            existing_path = store.state_path("topics", f"{slug}.json")
-            if existing_path.exists():
+            if store.has("topics", f"{slug}.json"):
                 existing = store.load_topic(slug)
                 old_by_id = {nd["id"]: nd for nd in existing.get("nodes", [])}
                 new_ids = {nd["id"] for nd in validated["nodes"]}
@@ -5328,7 +5426,7 @@ def cmd_stash(store: StateStore, args: argparse.Namespace) -> Any:
                 t_slug = VaultGate.validate_slug(raw_item.get("topic"), "topic")
                 n_id = VaultGate.validate_slug(raw_item.get("node"), "node")
                 node_obj: Optional[Dict[str, Any]] = None
-                if store.state_path("topics", f"{t_slug}.json").exists():
+                if store.has("topics", f"{t_slug}.json"):
                     t_data = store.load_topic(t_slug)
                     node_obj = next((n for n in t_data.get("nodes", []) if n.get("id") == n_id), None)
                 rec = StashEngine.create_record(raw_item, node_lookup=node_obj)
@@ -6069,7 +6167,7 @@ def cmd_canvas(store: StateStore, args: argparse.Namespace) -> Dict[str, Any]:
 
         if topic_slug:
             t_slug = VaultGate.validate_slug(topic_slug, "topic")
-            if not store.state_path("topics", f"{t_slug}.json").exists():
+            if not store.has("topics", f"{t_slug}.json"):
                 raise ValidationError(f"Topic {t_slug!r} not found.")
             t_data = store.load_topic(t_slug)
             p = MDCompiler.compile_topic_canvas(store, t_data, dest_folder=dest_folder)
@@ -6813,7 +6911,7 @@ def _generate_dock_canvas_html() -> str:
   button.plain { border-color: transparent; background: none; color: var(--second); }
   button.plain:hover { color: var(--accent); }
   :focus-visible { outline: 1px solid var(--accent); outline-offset: 2px; }
-  input[type="text"], textarea {
+  input[type="text"], input[type="url"], input[type="password"], textarea {
     width: 100%;
     padding: 9px 11px;
     border: 1px solid var(--strong);
@@ -6823,7 +6921,7 @@ def _generate_dock_canvas_html() -> str:
     line-height: 1.5;
     caret-color: var(--accent);
   }
-  input[type="text"]:focus, textarea:focus { outline: none; border-color: var(--accent); }
+  input[type="text"]:focus, input[type="url"]:focus, input[type="password"]:focus, textarea:focus { outline: none; border-color: var(--accent); }
   ::placeholder { color: #74869b; opacity: 1; }
   ::selection { background: rgba(56, 232, 255, 0.28); }
   textarea { display: block; resize: none; field-sizing: content; max-height: 260px; min-height: 62px; }
@@ -7201,9 +7299,9 @@ def _generate_dock_canvas_html() -> str:
   .nothing { position: absolute; inset: 0; display: grid; place-content: center; justify-items: center; gap: 14px; padding: 24px; text-align: center; color: var(--second); }
   .nothing h1 { font-size: 24px; font-weight: 600; letter-spacing: -0.015em; color: var(--text); }
   dialog {
-    margin: 12vh auto auto;
+    margin: 7vh auto auto;
     width: min(480px, calc(100vw - 28px));
-    max-height: 76vh;
+    max-height: 86vh;
     padding: 20px 22px;
     border: 1px solid var(--strong);
     border-top: 2px solid var(--accent);
@@ -7215,13 +7313,20 @@ def _generate_dock_canvas_html() -> str:
   dialog h2 { margin-bottom: 12px; font-size: 19px; font-weight: 600; letter-spacing: -0.01em; }
   dialog label { display: block; margin-top: 12px; }
   #homeShow { margin-top: 10px; white-space: pre-line; }
+  #aiGoes { margin-top: 8px; color: var(--muted); font-size: 13px; }
   dialog label select { display: block; width: 100%; min-height: 40px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 2px; background: var(--card); font-size: 15px; }
   dialog label :is(input, textarea, select) { margin-top: 5px; font-family: "Space Grotesk", system-ui, sans-serif; letter-spacing: 0; text-transform: none; color: var(--text); }
   dialog .acts { margin-top: 18px; justify-content: flex-end; }
+  /* The way on stays in sight while a long form scrolls behind it */
+  dialog form .acts { position: sticky; z-index: 1; bottom: -20px; margin: 6px 0 -20px; padding: 12px 0 20px; background: var(--card); }
   dialog p { color: var(--second); }
   .found { margin: 8px 0 0; list-style: none; }
   .found button { justify-content: space-between; width: 100%; min-height: 38px; padding: 4px 11px; border-color: transparent; background: none; text-align: left; white-space: normal; }
   .found button:hover, .found button.on { border-color: var(--accent); background: var(--focus); }
+  .folders { max-height: 168px; overflow-y: auto; }
+  dialog .browse { margin-top: 6px; }
+  dialog summary { margin-top: 14px; cursor: pointer; }
+  .sources { margin: 4px 0 0; padding-left: 18px; }
   .found small { font: 11px/16px var(--mono); color: var(--muted); white-space: nowrap; }
   .keys { display: grid; grid-template-columns: auto 1fr; gap: 9px 18px; }
   .keys dd { color: var(--second); }
@@ -7267,9 +7372,11 @@ def _generate_dock_canvas_html() -> str:
 <div class="menu" id="menu" popover>
   <button type="button" data-do="find">Find an idea <kbd>/</kbd></button>
   <button type="button" data-do="topic">New topic</button>
-  <button type="button" data-do="home">Notes folder</button>
+  <button type="button" data-do="home">Where things are kept</button>
+  <button type="button" data-do="ai" id="aiItem" hidden>AI</button>
+  <button type="button" data-do="meaning" id="meaningItem" hidden>Search by meaning</button>
   <button type="button" data-do="canvas">Export to an Obsidian canvas</button>
-  <button type="button" data-do="sync">Sync notes with the vault</button>
+  <button type="button" data-do="sync">Write the notes again</button>
   <button type="button" data-do="keys">Keyboard shortcuts <kbd>?</kbd></button>
 </div>
 
@@ -7307,14 +7414,71 @@ def _generate_dock_canvas_html() -> str:
 </dialog>
 <dialog id="homeBox" aria-labelledby="homeHead">
   <form method="dialog" id="homeForm">
-    <h2 id="homeHead">Where should your notes live?</h2>
-    <p>Choose a main folder of your vault. Mnemosyne makes one folder in it and keeps all its notes there, so they never mix with yours.</p>
-    <label>Main folder<select id="homeMain"></select></label>
+    <h2 id="homeHead">Where should things be kept?</h2>
+    <p>Mnemosyne makes one folder and keeps all its notes in it, so they never mix with yours. The notes are Markdown files: Obsidian opens them, and so does any editor.</p>
+    <label>Notes folder<input id="homeNotes" type="text" autocomplete="off" spellcheck="false"></label>
+    <button type="button" class="plain browse" id="homeBrowse" aria-expanded="false">Browse</button>
+    <ul class="found folders" id="homeFolders" hidden></ul>
+    <label>Folder inside it<select id="homeMain"></select></label>
     <p class="mono" id="homeShow"></p>
-    <p class="oops" id="homeOops"></p>
+    <details id="homeMore">
+      <summary>Progress data and private folders</summary>
+      <label>Progress data<select id="homeData">
+        <option value="notes">Files with your notes</option>
+        <option value="folder">Files in another folder</option>
+        <option value="sqlite">A SQLite database</option>
+        <option value="postgresql">A PostgreSQL database</option>
+      </select></label>
+      <label id="homeAtRow"><span id="homeAtName"></span><input id="homeAt" type="text" autocomplete="off" spellcheck="false"></label>
+      <p>Your schedules, answers and grades. They are copied to a new place, and the old copy stays.</p>
+      <label>Private folders, one on each line<textarea id="homePrivate" rows="2" spellcheck="false"></textarea></label>
+      <p>Mnemosyne never opens them. A name alone, like Diary, counts anywhere in the notes folder.</p>
+    </details>
+    <p class="oops" id="homeOops" role="alert"></p>
     <div class="acts">
       <button type="button" class="plain" data-close>Not now</button>
-      <button type="submit" class="primary">Use this folder</button>
+      <button type="submit" class="primary" id="homeGo">Save</button>
+    </div>
+  </form>
+</dialog>
+<dialog id="aiBox" aria-labelledby="aiHead">
+  <form method="dialog" id="aiForm">
+    <h2 id="aiHead">Which AI should teach you?</h2>
+    <p>It plans topics, writes lessons and grades your answers.</p>
+    <label>AI<select id="aiPick"></select></label>
+    <p id="aiGoes"></p>
+    <label id="aiUrlRow">Address<input id="aiUrl" type="text" inputmode="url" autocomplete="off" spellcheck="false" placeholder="the address that the service gives"></label>
+    <label>Model<input id="aiModel" type="text" autocomplete="off" spellcheck="false"></label>
+    <label id="aiKeyRow">API key<input id="aiKey" type="password" autocomplete="off"></label>
+    <p class="oops" id="aiOops" role="alert"></p>
+    <div class="acts">
+      <button type="button" class="plain" data-close>Cancel</button>
+      <button type="submit" class="primary" id="aiGo">Test and use</button>
+    </div>
+  </form>
+</dialog>
+<dialog id="meaningBox" aria-labelledby="meaningHead">
+  <form method="dialog" id="meaningForm">
+    <h2 id="meaningHead">Search by meaning</h2>
+    <p>It finds notes and ideas that are about the same thing, also in other words or another language. Plans build on what you learned, lessons are written with your notes in view, and ideas that are easy to mix up are reviewed together.</p>
+    <label>Model that compares texts<select id="meaningKind"></select></label>
+    <label id="meaningUrlRow">Address<input id="meaningUrl" type="text" inputmode="url" autocomplete="off" spellcheck="false"></label>
+    <label>Model<input id="meaningModel" type="text" autocomplete="off" spellcheck="false"></label>
+    <label id="meaningKeyRow">API key<input id="meaningKey" type="password" autocomplete="off"></label>
+    <label>Where the index is kept<select id="meaningStoreKind">
+      <option value="">A file on this computer</option>
+      <option value="qdrant">Qdrant</option>
+      <option value="postgresql">PostgreSQL with pgvector</option>
+    </select></label>
+    <label id="meaningStoreRow"><span id="meaningStoreName"></span><input id="meaningStore" type="text" autocomplete="off" spellcheck="false"></label>
+    <label id="meaningStoreKeyRow">Its API key, if it asks for one<input id="meaningStoreKey" type="password" autocomplete="off"></label>
+    <p id="meaningGoes"></p>
+    <p class="mono" id="meaningNow" role="status"></p>
+    <p class="oops" id="meaningOops" role="alert"></p>
+    <div class="acts">
+      <button type="button" class="plain" data-close>Cancel</button>
+      <button type="button" class="plain" id="meaningOff">Turn off</button>
+      <button type="submit" class="primary" id="meaningGo">Turn on</button>
     </div>
   </form>
 </dialog>
@@ -7554,6 +7718,10 @@ const dock = {
     const before = new Map([...this.items].map(([k, i]) => [k, i.nd]));
     this.busy = Object.fromEntries(this.world.topics.map(t => [t.slug, { planning: t.planning, writing: t.nodes.some(n => n.writing) }]));
     this.world = world;
+    $('aiItem').hidden = !world.ai;
+    if (world.ai) $('aiItem').textContent = `AI: ${world.ai.title}`;
+    $('meaningItem').hidden = !world.meaning;
+    if (world.meaning) $('meaningItem').textContent = `Search by meaning: ${world.meaning.on ? 'on' : 'off'}`;
     this.rev = world.rev;
     this.sync();
     if (first) this.start();
@@ -7721,8 +7889,8 @@ const dock = {
       item.when = opens;
       name.textContent = `${item.when}.`;
     } else if (nd.due && !nd.waiting) item.when = as === 'due' ? `Due since ${day(nd.due)}` : `Next review ${day(nd.due)}`;
-    else if (as === 'writing') item.when = 'Claude is writing it';
-    else item.when = nd.grading ? 'Claude is grading' : nd.waiting ? (this.world.grader ? 'Not graded yet' : 'Run /review in Claude') : 'New idea';
+    else if (as === 'writing') item.when = `${who()} is writing it`;
+    else item.when = nd.grading ? `${who()} is grading` : nd.waiting ? (this.world.grader ? 'Not graded yet' : 'Run /review in Claude Code') : 'New idea';
     item.brief.replaceChildren(...(as === 'locked' ? [] : [make('span', '', item.when)]));
     if (as !== 'locked') item.brief.appendChild(make('span', 'links', [item.needs.length && `←${item.needs.length}`, item.unlocks.length && `${item.unlocks.length}→`].filter(Boolean).join(' ')));
     // A card that is being answered keeps its form when only its dates change
@@ -7755,21 +7923,21 @@ const dock = {
     if (due) facts.append(make('span', 'due', `${due} due`), ' · ');
     if (ready) facts.append(make('span', 'ready', `${ready} ready`), ' · ');
     const writing = count(n => n.writing);
-    if (topic.planning) facts.append(make('span', 'busy', 'Claude is planning it'));
+    if (topic.planning) facts.append(make('span', 'busy', `${who()} is planning it`));
     else facts.append(topic.nodes.length ? `${learned} of ${topic.nodes.length} learned` : 'Not planned yet');
     if (writing) facts.append(' · ', make('span', 'busy', `${plural(writing, 'lesson', 'lessons')} on the way`));
     sign.appendChild(facts);
     blank.replaceChildren();
     if (topic.error) blank.append(make('p', '', 'This topic could not be read.'), make('code', '', topic.error));
-    else if (topic.planning) blank.append(make('strong', '', 'Claude is planning your topic'), make('p', '', 'It looks for the ideas you need and puts them in order. This takes about half a minute. You can go on studying something else.'));
+    else if (topic.planning) blank.append(make('strong', '', `${who()} is planning your topic`), make('p', '', 'It looks for the ideas you need and puts them in order. This takes about half a minute. You can go on studying something else.'));
     else if (!topic.nodes.length) {
       blank.append(make('strong', '', topic.problem ? 'The plan was not finished' : 'No ideas here yet'));
       if (topic.problem) blank.append(make('p', '', topic.problem));
       if (this.world.grader) {
-        const plan = make('button', 'primary', topic.problem ? 'Try again' : 'Plan it with Claude');
+        const plan = make('button', 'primary', topic.problem ? 'Try again' : `Plan it with ${who()}`);
         plan.onclick = () => this.plan(topic.slug);
         blank.append(plan);
-      } else blank.append(make('p', '', 'This dock runs without Claude, so it cannot plan the topic.'));
+      } else blank.append(make('p', '', noAi('so it cannot plan the topic.')));
     }
     blank.classList.toggle('busy', !!topic.planning);
     blank.hidden = !!topic.nodes.length;
@@ -8386,7 +8554,7 @@ const dock = {
       parts.push(main.when);
     } else if (region) {
       const { nodes } = region.topic;
-      parts.push(make('b', '', 'Topic'), make('em', 'phone', region.topic.title), nodes.length ? `${learned(nodes)} of ${plural(nodes.length, 'idea', 'ideas')} learned` : region.topic.planning ? 'Claude is planning it' : 'Not planned yet');
+      parts.push(make('b', '', 'Topic'), make('em', 'phone', region.topic.title), nodes.length ? `${learned(nodes)} of ${plural(nodes.length, 'idea', 'ideas')} learned` : region.topic.planning ? `${who()} is planning it` : 'Not planned yet');
       const writing = nodes.filter(n => n.writing).length;
       const missing = nodes.filter(n => n.unwritten).length;
       if (writing) parts.push(Object.assign(make('b', '', `${plural(writing, 'lesson', 'lessons')} on the way`), { title: 'You can start with the ideas that are ready' }));
@@ -8437,8 +8605,8 @@ const dock = {
     $('waitingBtn').replaceChildren(make('b', '', String(grading || waiting)), make('span', '', wait));
     $('waitingBtn').setAttribute('aria-label', `${plural(grading || waiting, 'answer', 'answers')} ${wait}`);
     const note = make('p');
-    if (!grader) note.append(make('strong', '', 'Your answers wait for grading'), 'Open Claude and run ', make('code', '', '/review'), '. This page updates by itself, and new ideas open when the answers before them are graded right.');
-    else if (grading) note.append(make('strong', '', 'Claude is grading'), 'This takes a few seconds for each answer. You can go on studying.');
+    if (!grader) note.append(make('strong', '', 'Your answers wait for grading'), this.world.ai ? 'Choose an AI in the menu, or open Claude Code and run ' : 'Open Claude Code and run ', make('code', '', '/review'), '. This page updates by itself, and new ideas open when the answers before them are graded right.');
+    else if (grading) note.append(make('strong', '', `${who()} is grading`), 'This takes a few seconds for each answer. You can go on studying.');
     else note.append(make('strong', '', 'Your answers wait for grading'), 'They were not graded when you wrote them.');
     $('waitingInfo').replaceChildren(note);
     if (grader && grading < waiting) {
@@ -8469,10 +8637,10 @@ const dock = {
     else if (this.opened && owes(this.opened.nd)) toast('This is the last one.');
     else if (!this.world.waiting) toast('Nothing to study right now.');
     else if (this.world.grading) toast('Nothing left to study now. New ideas may open when your answers are graded.');
-    else toast(`Nothing left to study now. ${this.world.grader ? 'Some answers still wait for grading: see the top bar.' : 'Run /review in Claude to grade your answers.'}`);
+    else toast(`Nothing left to study now. ${this.world.grader ? 'Some answers still wait for grading: see the top bar.' : 'Run /review in Claude Code to grade your answers.'}`);
   },
 
-  // Ask Claude to grade one saved answer, or all of them
+  // Ask the AI to grade one saved answer, or all of them
   async grade(item) {
     try {
       await api('/api/grade', item ? { topic: item.region.slug, node: item.id } : {});
@@ -8480,7 +8648,7 @@ const dock = {
     } catch (err) { toast(`Grading could not start: ${err.message}`); }
   },
 
-  // Ask Claude to plan an empty topic, or to write the lessons that are missing in it
+  // Ask the AI to plan an empty topic, or to write the lessons that are missing in it
   async plan(slug) {
     try {
       await api('/api/plan', { topic: slug });
@@ -8495,6 +8663,22 @@ const dock = {
     const on = make('button', 'primary', next ? (next.kind === 'due' ? `Next review, ${left} left` : 'Learn the next idea') : 'Back to the topic');
     on.onclick = () => (this.nextOf() ? this.next() : this.out());
     return on;
+  },
+
+  // Learned ideas that are close to this one
+  closeTo(nd) {
+    if (!nd.near) return [];
+    const box = make('div', 'near');
+    box.appendChild(make('h3', '', 'Easy to mix up with'));
+    const acts = make('div', 'acts');
+    nd.near.forEach(other => {
+      const go = make('button', 'plain', other.title);
+      go.type = 'button';
+      go.onclick = () => this.open(this.items.get(keyOf(other.topic, other.node)), true);
+      acts.appendChild(go);
+    });
+    box.appendChild(acts);
+    return [box];
   },
 
   studyCard(item) {
@@ -8534,7 +8718,7 @@ const dock = {
       return teach;
     };
     if (nd.writing && !nd.waiting && nd.status === 'ready') {
-      const wait = make('p', 'prose busy-text thinking', 'Claude is writing this lesson. It opens here when it is ready, usually in less than a minute.');
+      const wait = make('p', 'prose busy-text thinking', `${who()} is writing this lesson. It opens here when it is ready, usually in less than a minute.`);
       wait.setAttribute('role', 'status');
       study.appendChild(wait);
       return;
@@ -8561,11 +8745,11 @@ const dock = {
         again.onclick = () => this.grade(item);
         acts.appendChild(again);
       }
-      const how = nd.grading ? make('p', 'prose busy-text', 'Claude is grading your answer. Compare the two while you wait, or go on.')
+      const how = nd.grading ? make('p', 'prose busy-text', `${who()} is grading your answer. Compare the two while you wait, or go on.`)
         : nd.failed ? make('p', 'oops', `This answer was not graded. ${nd.failed}`)
-        : make('p', 'prose', this.world.grader ? 'Compare the two. This answer is not graded yet.' : 'Compare the two. Your answer is graded when you run /review in Claude.');
+        : make('p', 'prose', this.world.grader ? 'Compare the two. This answer is not graded yet.' : 'Compare the two. Your answer is graded when you run /review in Claude Code.');
       how.setAttribute('role', 'status');
-      study.append(ask(nd.probe, nd.level), ...section('Your answer', nd.words || 'You did not remember this one.'), ...section('The idea', nd.claim, 'claim'), how, acts);
+      study.append(ask(nd.probe, nd.level), ...section('Your answer', nd.words || 'You did not remember this one.'), ...section('The idea', nd.claim, 'claim'), ...this.closeTo(nd), how, acts);
       return;
     }
     const verdict = [];
@@ -8581,12 +8765,12 @@ const dock = {
       if (nd.graded.score < 3) { acts.appendChild(teachMe()); on.className = ''; }
       if (canRetry) acts.appendChild(tryAgain());
       acts.appendChild(on);
-      study.append(ask(nd.graded.probe || nd.probe, nd.graded.level), ...section('Your answer', nd.graded.words || 'You did not remember this one.'), ...verdict, ...section('The idea', nd.claim, 'claim'), acts);
+      study.append(ask(nd.graded.probe || nd.probe, nd.graded.level), ...section('Your answer', nd.graded.words || 'You did not remember this one.'), ...verdict, ...section('The idea', nd.claim, 'claim'), ...this.closeTo(nd), acts);
       return;
     }
     // The last question was a harder one: show it with its own answer, apart from the words about the idea
     const last = nd.graded && nd.graded.harder ? [ask(nd.graded.probe, nd.graded.level), ...section('Your answer', nd.graded.words || 'You did not remember this one.')] : [];
-    study.append(...section('The idea', nd.claim || 'This idea has not been tested yet.', 'claim'), ...section('How it comes about', nd.discovery), ...section('Your own words, last time', nd.words), ...last, ...verdict, ...(last.length ? [] : section('The question', nd.probe)));
+    study.append(...section('The idea', nd.claim || 'This idea has not been tested yet.', 'claim'), ...section('How it comes about', nd.discovery), ...section('Your own words, last time', nd.words), ...last, ...verdict, ...(last.length ? [] : section('The question', nd.probe)), ...this.closeTo(nd));
     if (canRetry) {
       const acts = make('div', 'acts');
       acts.append(teachMe(), tryAgain());
@@ -8615,7 +8799,7 @@ const dock = {
       const { node } = await api(`/api/node?topic=${encodeURIComponent(item.region.slug)}&node=${encodeURIComponent(item.id)}`);
       const lesson = node.lesson || { idea: node.unconditional_truth || node.claim, why: node.motivated_discovery, short: node.unwritten };
       const steps = [missed ? 'missed' : lesson.problem && 'problem', 'idea', lesson.exercise && 'together', item.nd.status !== 'known' && 'question'].filter(Boolean);
-      item.lesson = { ...lesson, steps, step: steps[0], missed, talks: {} };
+      item.lesson = { ...lesson, sources: node.sources || [], steps, step: steps[0], missed, talks: {} };
       item.judged = false;
       this.redraw(item);
     } catch (err) { toast(`The lesson could not be opened: ${err.message}`); }
@@ -8693,6 +8877,17 @@ const dock = {
         study.appendChild(box);
       }
       study.append(...section('Why it is like this', lesson.why));
+      if (lesson.sources.length) {
+        const [box] = section('Written with these notes of yours in view', ' ');
+        const list = make('ul', 'sources');
+        lesson.sources.forEach(s => {
+          const row = make('li', '', s.link ? '' : s.title);
+          if (s.link) { const link = make('a', '', s.title); link.href = s.link; row.appendChild(link); }
+          list.appendChild(row);
+        });
+        box.lastChild.replaceWith(list);
+        study.appendChild(box);
+      }
       onward(true);
     } else {
       this.talk(item, study, acts, { step: 'together', ask: lesson.exercise.ask, label: 'Your try', hint: 'Not graded. You can look back at the idea.', help: lesson.exercise.hint, answer: lesson.exercise.answer, send: 'Check it', onward });
@@ -8700,7 +8895,7 @@ const dock = {
     study.appendChild(acts);
   },
 
-  // One exchange with the teacher: the learner tries, Claude replies. Without Claude the lesson's own hint and answer help
+  // One exchange with the teacher: the learner tries, the AI replies. Without an AI the lesson's own hint and answer help
   talk(item, study, acts, { step, ask, label, hint, help, answer, send, onward }) {
     const { lesson } = item;
     const live = this.world.grader;
@@ -8759,13 +8954,13 @@ const dock = {
     if (talk && talk.text) box.append(make('h3', '', label), make('p', 'prose', talk.text));
     if (box.childElementCount) study.appendChild(box);
     if (talk && talk.busy) {
-      const wait = make('p', 'prose busy-text thinking', step === 'missed' ? 'Claude is looking at your answer…' : 'Claude is reading it…');
+      const wait = make('p', 'prose busy-text thinking', step === 'missed' ? `${who()} is looking at your answer…` : `${who()} is reading it…`);
       wait.setAttribute('role', 'status');
       study.appendChild(wait);
       return;
     }
     const failed = talk && talk.failed;
-    if (failed) study.appendChild(make('p', 'oops', `Claude did not reply. ${failed}`));
+    if (failed) study.appendChild(make('p', 'oops', `${who()} did not reply. ${failed}`));
     study.appendChild(this.reply(talk && talk.reply ? talk : { reply: answer || help }, step === 'missed' && label));
     const done = !talk || step === 'missed' || failed || talk.right === 'yes' || talk.right === undefined;
     if (!done && talk.attempt < 3) {
@@ -9007,7 +9202,7 @@ const dock = {
 
   onKey(e) {
     if (document.querySelector('dialog[open]')) return false;
-    const typing = e.target.closest && e.target.closest('textarea, input[type="text"]');
+    const typing = e.target.closest && e.target.closest('textarea, input[type="text"], input[type="password"]');
     const open = this.opened;
     const form = open && open.study.querySelector('form');
     if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { if (form) form.requestSubmit(); return !!form; }
@@ -9223,8 +9418,8 @@ function openTopicBox() {
   $('topicForm').reset();
   $('topicOops').textContent = '';
   const { grader } = dock.world;
-  $('topicHow').textContent = grader ? 'Claude plans the ideas and writes a lesson for each one. You can start after about half a minute, while the rest is written.'
-    : 'This dock runs without Claude, so the topic stays empty until you open it in a dock that has Claude.';
+  $('topicHow').textContent = grader ? `${who()} plans the ideas and writes a lesson for each one. You can start after about half a minute, while the rest is written.`
+    : noAi('so the topic stays empty until an AI plans it.');
   $('topicGo').textContent = grader ? 'Plan this topic' : 'Create topic';
   $('topicBox').showModal();
 }
@@ -9237,36 +9432,254 @@ $('topicForm').onsubmit = async e => {
     dock.look(dock.topicView(dock.regions.get(topic)));
   } catch (err) { $('topicOops').textContent = `The topic was not created: ${err.message}`; }
 };
-// The main folder of the vault. The page asks for it once, and the menu can change it
-function openHomeBox() {
-  const { main, choices } = dock.world.home;
-  $('homeOops').textContent = '';
-  $('homeMain').replaceChildren(...['', ...choices].map(name => {
-    const option = make('option', '', name || 'No main folder (the top of the vault)');
-    option.value = name;
-    return option;
-  }));
-  $('homeMain').value = main;
+// Where notes and progress data are kept. The page asks once, and the menu can change it
+const DATA_PLACE = { folder: 'Folder', sqlite: 'Database file', postgresql: 'Database address' };
+let kept = null;
+const dataKept = () => {
+  const { data_in_notes: within, data_kind: kind, data } = dock.world.where;
+  return within ? { kind: 'notes', at: '' } : { kind, at: kind === 'sqlite' ? data.replace(/^sqlite:\/\//, '') : data };
+};
+const privateList = () => $('homePrivate').value.split('\n').map(line => line.trim()).filter(Boolean);
+function mainChoices(names, chosen) {
+  $('homeMain').replaceChildren(...['', ...names].map(name => new Option(name || 'No folder (the top of the notes folder)', name)));
+  if (chosen && !names.includes(chosen)) $('homeMain').add(new Option(chosen, chosen));
+  $('homeMain').value = chosen;
   $('homeMain').onchange();
+}
+function openHomeBox() {
+  const { where, home } = dock.world;
+  kept = { ...where, main: home.main, ...dataKept() };
+  $('homeOops').textContent = where.fixed ? 'The folders were given when the dock was started, so only the folder inside can be chosen here.' : '';
+  $('homeNotes').value = where.notes;
+  mainChoices(home.choices, home.main);
+  $('homeData').value = kept.kind;
+  $('homeData').onchange();
+  $('homePrivate').value = where.private.join('\n');
+  for (const id of ['homeNotes', 'homeBrowse', 'homeData', 'homeAt', 'homePrivate']) $(id).disabled = where.fixed;
+  $('homeFolders').hidden = true;
+  $('homeMore').open = false;
   $('homeBox').showModal();
 }
 $('homeMain').onchange = () => {
   const main = $('homeMain').value;
   $('homeShow').textContent = `${main ? `${main} / ` : ''}Mnemosyne / subject / topic`;
 };
+$('homeData').onchange = () => {
+  const kind = $('homeData').value;
+  $('homeAtRow').hidden = kind === 'notes';
+  $('homeAtName').textContent = DATA_PLACE[kind] || '';
+  $('homeAt').type = kind === 'postgresql' ? 'password' : 'text';  // the address may hold a password
+  $('homeAt').value = kind === kept.kind ? kept.at : '';
+  $('homeAt').placeholder = kind === 'postgresql' ? 'postgresql://user:password@host/name' : kind === 'sqlite' ? '/home/you/mnemosyne.db' : '/home/you/mnemosyne-data';
+};
+const folderList = at => api(`/api/folders?in=${encodeURIComponent(at)}`);
+async function showFolders(at) {
+  const list = await folderList(at);
+  $('homeNotes').value = list.at;
+  const row = (label, path) => {
+    const button = make('button', 'plain', label);
+    button.type = 'button';
+    button.onclick = () => showFolders(path).catch(err => { $('homeOops').textContent = err.message; });
+    const item = make('li');
+    item.append(button);
+    return item;
+  };
+  $('homeFolders').replaceChildren(...(list.parent === list.at ? [] : [row('Up one folder', list.parent)]),
+    ...list.folders.map(name => row(name, `${list.at.replace(/\/$/, '')}/${name}`)));
+  $('homeFolders').hidden = false;
+  $('homeOops').textContent = '';
+  mainChoices(list.folders, list.at === kept.notes ? kept.main : '');
+}
+$('homeBrowse').onclick = () => {
+  if (!$('homeFolders').hidden) { $('homeFolders').hidden = true; return; }
+  showFolders($('homeNotes').value.trim()).catch(err => { $('homeOops').textContent = err.message; });
+};
+$('homeNotes').onchange = async () => {
+  try {
+    const list = await folderList($('homeNotes').value.trim());
+    mainChoices(list.folders, list.at === kept.notes ? kept.main : '');
+    $('homeOops').textContent = '';
+  } catch (err) { $('homeOops').textContent = err.message; }
+};
 $('homeForm').onsubmit = async e => {
   e.preventDefault();
+  const asked = {};
+  const notes = $('homeNotes').value.trim().replace(/(.)\/+$/, '$1');
+  const main = $('homeMain').value;
+  const kind = $('homeData').value;
+  const at = $('homeAt').value.trim();
+  if (notes !== kept.notes) asked.notes = notes;
+  if (kind !== kept.kind || (kind !== 'notes' && at !== kept.at)) {
+    if (kind !== 'notes' && !at) { $('homeMore').open = true; $('homeOops').textContent = 'Say where the data should go.'; return; }
+    asked.data = kind === 'notes' ? '' : kind === 'sqlite' && !at.startsWith('sqlite:') ? `sqlite://${at}` : at;
+  }
+  if (privateList().join('\n') !== kept.private.join('\n')) asked.private = privateList();
+  $('homeGo').disabled = true;
+  $('homeOops').textContent = '';
+  let told = {};
   try {
-    const { folder } = await api('/api/home', { main: $('homeMain').value });
+    if (Object.keys(asked).length) {
+      if (asked.notes !== undefined || main !== kept.main) asked.main = main;
+      told = await api('/api/where', asked);
+    } else await api('/api/home', { main });
     $('homeBox').close();
     await dock.load();
-    toast(`Your notes are in ${folder}.`, 9000);
-  } catch (err) { $('homeOops').textContent = `The folder was not changed: ${err.message}`; }
+    toast([`Your notes are in ${dock.world.where.notes}/${dock.world.where.folder}.`, ...(told.done || [])].join(' '), 9000);
+  } catch (err) { $('homeOops').textContent = `Not changed. ${err.message}`; }
+  $('homeGo').disabled = false;
 };
 document.querySelectorAll('[data-close]').forEach(b => { b.onclick = () => b.closest('dialog').close(); });
 document.querySelectorAll('dialog').forEach(d => { d.onclick = e => { if (e.target === d) d.close(); }; });
 
+// The chosen AI, by the name it is called with
+const who = () => dock.world?.ai?.name || 'The AI';
+const noAi = then => (dock.world.ai ? `No AI is ready (choose one in the menu), ${then}` : `This dock runs without an AI, ${then}`);
+
+let aiState = null;
+const aiChoice = () => aiState.choices.find(c => c.id === $('aiPick').value);
+async function openAiBox() {
+  aiState = await api('/api/ai');
+  $('aiPick').replaceChildren(...aiState.choices.map(c => {
+    const option = new Option(c.found ? c.title : `${c.title} (not installed)`, c.id);
+    option.disabled = !c.found;
+    return option;
+  }));
+  $('aiPick').value = aiState.current;
+  $('aiPick').onchange();
+  $('aiOops').textContent = aiState.why || '';
+  $('aiBox').showModal();
+}
+$('aiPick').onchange = () => {
+  const c = aiChoice();
+  $('aiGoes').textContent = `What you write is sent to ${c.goes_to}`;
+  $('aiUrlRow').hidden = $('aiKeyRow').hidden = !c.api;
+  $('aiUrl').value = c.url;
+  $('aiModel').value = c.model;
+  $('aiModel').placeholder = c.model_default || (c.api ? 'the name of a model' : 'the one the tool is set to');
+  $('aiKey').value = '';
+  $('aiKey').placeholder = c.has_key ? 'saved: leave empty to keep it' : 'kept on this computer only';
+  $('aiOops').textContent = '';
+};
+$('aiForm').onsubmit = async e => {
+  e.preventDefault();
+  const c = aiChoice();
+  $('aiGo').disabled = true;
+  $('aiOops').textContent = 'Asking it something small…';
+  try {
+    const { id } = await api('/api/ai', { provider: c.id, model: $('aiModel').value, url: $('aiUrl').value, key: $('aiKey').value });
+    let tried = { done: false };
+    while (!tried.done) {
+      await new Promise(go => setTimeout(go, 400));
+      tried = await api(`/api/ai?id=${id}`);
+    }
+    if (tried.failed) throw new Error(tried.failed);
+    $('aiBox').close();
+    await dock.load();
+    toast(`${who()} teaches you now.`);
+  } catch (err) { $('aiOops').textContent = `Not changed. ${err.message}`; }
+  $('aiGo').disabled = false;
+};
+
+// Search by meaning: off until it is turned on here
+let meaningState = null;
+let meaningTimer = 0;
+const meaningKind = () => meaningState.kinds.find(k => k.id === $('meaningKind').value);
+const localAddress = url => /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:|\/|$)/.test(url);
+const storeKind = store => (!store ? '' : store.startsWith('postgres') ? 'postgresql' : 'qdrant');
+function meaningWords() {
+  const url = $('meaningUrl').value.trim() || meaningKind().url;
+  const to = localAddress(url) ? 'This model runs on this computer, so reading your notes sends nothing away.' : `The text of your notes is sent to ${url}.`;
+  $('meaningGoes').textContent = `Every note in your notes folder is read, except in private and hidden folders. ${to} Passages that fit a lesson or a plan go to ${who()} with the request.`;
+}
+function meaningNow() {
+  const s = meaningState;
+  $('meaningNow').textContent = !s.on ? 'It is off.' : s.working ? (s.of ? `Reading your notes: ${s.read} of ${s.of}` : 'Reading your notes…')
+    : `${plural(s.notes, 'note', 'notes')} and ${plural(s.ideas, 'idea', 'ideas')} are indexed.${s.left_out ? ` ${s.left_out} too large or unreadable.` : ''}`;
+  if (s.problem) $('meaningOops').textContent = s.problem;
+}
+async function meaningWatch() {
+  clearTimeout(meaningTimer);
+  if (!$('meaningBox').open || !(meaningState.working || meaningState.on)) return;
+  meaningTimer = setTimeout(async () => {
+    meaningState = await api('/api/meaning');
+    meaningNow();
+    meaningWatch();
+  }, 1000);
+}
+async function openMeaningBox() {
+  meaningState = await api('/api/meaning');
+  const s = meaningState;
+  $('meaningKind').replaceChildren(...s.kinds.map(k => new Option(k.title, k.id)));
+  $('meaningKind').value = s.kind;
+  $('meaningKind').onchange();
+  $('meaningStoreKind').value = storeKind(s.store);
+  $('meaningStoreKind').onchange();
+  $('meaningOops').textContent = '';
+  $('meaningOff').hidden = !s.on;
+  $('meaningGo').textContent = s.on ? 'Save' : 'Turn on';
+  meaningNow();
+  $('meaningBox').showModal();
+  meaningWatch();
+}
+$('meaningKind').onchange = () => {
+  const k = meaningKind();
+  const same = k.id === meaningState.kind;
+  $('meaningUrl').value = same ? meaningState.url : k.url;
+  $('meaningModel').value = same ? meaningState.model : k.model;
+  $('meaningKey').value = '';
+  $('meaningKey').placeholder = same && meaningState.has_key ? 'saved: leave empty to keep it' : 'kept on this computer only';
+  $('meaningKeyRow').hidden = k.id === 'ollama';
+  meaningWords();
+};
+$('meaningUrl').oninput = meaningWords;
+$('meaningStoreKind').onchange = () => {
+  const kind = $('meaningStoreKind').value;
+  const same = kind === storeKind(meaningState.store);
+  $('meaningStoreRow').hidden = !kind;
+  $('meaningStoreKeyRow').hidden = kind !== 'qdrant';
+  $('meaningStoreName').textContent = kind === 'qdrant' ? 'Address of Qdrant' : 'Database address';
+  $('meaningStore').type = kind === 'postgresql' && !same ? 'password' : 'text';
+  $('meaningStore').value = same ? meaningState.store : kind === 'qdrant' ? 'http://127.0.0.1:6333' : '';
+  $('meaningStore').placeholder = kind === 'postgresql' ? 'postgresql://user:password@host/name' : '';
+  $('meaningStoreKey').value = '';
+  $('meaningStoreKey').placeholder = meaningState.has_store_key ? 'saved: leave empty to keep it' : '';
+};
+async function meaningChange(asked, during) {
+  $('meaningGo').disabled = $('meaningOff').disabled = true;
+  $('meaningOops').textContent = '';
+  $('meaningNow').textContent = during;
+  clearTimeout(meaningTimer);
+  try {
+    const { id } = await api('/api/meaning', asked);
+    let tried = { done: false };
+    while (!tried.done) {
+      await new Promise(go => setTimeout(go, 400));
+      tried = await api(`/api/meaning?id=${id}`);
+    }
+    if (tried.failed) throw new Error(tried.failed);
+    $('meaningBox').close();
+    await dock.load();
+    toast(asked.on ? 'Search by meaning is on. Your notes are being read.' : tried.kept || 'Search by meaning is off, and its index is deleted.', 9000);
+  } catch (err) {
+    meaningState = await api('/api/meaning');
+    meaningNow();
+    meaningWatch();
+    $('meaningOops').textContent = `Not changed. ${err.message}`;
+  }
+  $('meaningGo').disabled = $('meaningOff').disabled = false;
+}
+$('meaningForm').onsubmit = e => {
+  e.preventDefault();
+  const store = $('meaningStoreKind').value ? $('meaningStore').value.trim() : '';
+  if ($('meaningStoreKind').value && !store) { $('meaningOops').textContent = 'Say where the index should go.'; return; }
+  meaningChange({ on: true, kind: $('meaningKind').value, url: $('meaningUrl').value, model: $('meaningModel').value,
+    key: $('meaningKey').value, store, store_key: $('meaningStoreKey').value }, 'Asking the model something small…');
+};
+$('meaningOff').onclick = () => meaningChange({ on: false }, 'Turning it off…');
+
 const actions = {
+  ai: openAiBox,
+  meaning: openMeaningBox,
   find: openFind,
   topic: openTopicBox,
   home: openHomeBox,
@@ -9303,7 +9716,10 @@ $('legend').append(...['known', 'due', 'ready', 'locked'].map(look => {
 document.fonts.ready.then(() => { dock.items.forEach(i => { i.lines = null; }); if (dock.started) dock.wake(); });
 
 dock.listen();
-dock.load().then(() => { if (!dock.world.home.chosen) openHomeBox(); }).catch(err => {
+dock.load().then(() => {
+  if (!dock.world.home.chosen) openHomeBox();
+  else if (dock.world.ai && !dock.world.grader) openAiBox();
+}).catch(err => {
   const box = make('div', 'nothing');
   box.append(make('h1', '', 'Your graph could not be loaded'), make('p', '', err.message));
   dock.el.appendChild(box);
@@ -9337,15 +9753,41 @@ def lesson_request(node: Dict[str, Any], body: Dict[str, Any], last: Optional[Di
 def dock_rev(store: "StateStore", grader: Optional[Any] = None) -> str:
     """Cheap fingerprint of the learning state, so that an open Study Dock notices graded answers."""
     parts = [current_date().isoformat(), str(grader.tick if grader else None)]
-    topics_dir = store.state_path("topics")
-    files = sorted(topics_dir.glob("*.json")) if topics_dir.is_dir() else []
-    for p in files + [store.state_path("stash.jsonl")]:
-        try:
-            st = p.stat()
-            parts.append(f"{p.name}:{st.st_mtime_ns}:{st.st_size}")
-        except OSError:
-            continue
+    parts += store.stamp()
     return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:16]
+
+
+def _link_close_ideas(topics: List[Dict[str, Any]], queue: List[Dict[str, Any]], near: Dict[str, List[str]]) -> List[Dict[str, Any]]:
+    """
+    Tells each learned idea which learned ideas are easy to mix up with it, and puts their reviews next to
+    each other, where the difference has to be seen. Returns the queue in that order.
+    """
+    views = {f"{t['slug']}/{n['id']}": (t, n) for t in topics for n in t["nodes"]}
+    learned = {name for name, (_, n) in views.items() if n["status"] in ("due", "known", "learning")}
+    close: Dict[str, List[str]] = {}
+    for name, others in near.items():
+        for other in others:
+            if name in learned and other in learned:
+                for a, b in ((name, other), (other, name)):
+                    if b not in close.setdefault(a, []):
+                        close[a].append(b)
+    for name, others in close.items():
+        views[name][1]["near"] = [
+            {"topic": views[o][0]["slug"], "node": views[o][1]["id"], "title": views[o][1].get("title") or views[o][1]["id"]}
+            for o in others
+        ]
+    due = {f"{q['topic']}/{q['node']}": q for q in queue if q["kind"] == "due"}
+    ordered: List[Dict[str, Any]] = []
+    for name in list(due):
+        for pick in [name, *close.get(name, [])]:
+            if pick in due:
+                ordered.append(due.pop(pick))
+    return ordered + [q for q in queue if q["kind"] != "due"]
+
+
+def note_sources(store: "StateStore", paths: Any) -> List[Dict[str, Any]]:
+    """The learner's own notes that a lesson was written with, by name."""
+    return [{"title": Path(p).stem, "link": obsidian_link(store, p)} for p in paths or [] if isinstance(p, str)]
 
 
 def build_dock_world(store: "StateStore", grader: Optional[Any] = None) -> Dict[str, Any]:
@@ -9358,7 +9800,6 @@ def build_dock_world(store: "StateStore", grader: Optional[Any] = None) -> Dict[
     rev = dock_rev(store, grader)
     planner = grader.planner if grader else None
     today = current_date()
-    vault_name = store.gate.vault_root.name
     stashed = {(r.get("topic"), r.get("node")): r for r in store.read_jsonl("stash.jsonl")}
     topics: List[Dict[str, Any]] = []
     due_queue: List[Dict[str, Any]] = []
@@ -9433,10 +9874,7 @@ def build_dock_world(store: "StateStore", grader: Optional[Any] = None) -> Dict[
                     view["harder"] = {k: track.get(k) for k in ("asked", "passed")}
                 note = (nd.get("obsidian") or {}).get("note_path")
                 if note:
-                    view["note"] = (
-                        f"obsidian://open?vault={urllib.parse.quote(vault_name, safe='')}"
-                        f"&file={urllib.parse.quote(str(note), safe='')}"
-                    )
+                    view["note"] = obsidian_link(store, str(note))
                 if waiting is not None or (credited and fsrs.reps > 0 and status != "due"):
                     view["claim"] = nd.get("unconditional_truth") or nd.get("claim")
                     view["discovery"] = nd.get("motivated_discovery")
@@ -9471,19 +9909,26 @@ def build_dock_world(store: "StateStore", grader: Optional[Any] = None) -> Dict[
         })
 
     due_queue.sort(key=lambda q: (q["due"], q["stability"] or 0.0, q["topic"], q["node"]))
+    search = getattr(grader, "meaning", None)
+    queue = [
+        {"topic": q["topic"], "node": q["node"], "kind": kind}
+        for kind, items in (("due", due_queue), ("ready", new_queue))
+        for q in items
+    ]
+    if search:
+        queue = _link_close_ideas(topics, queue, search.near())
     return {
         "ok": True,
         "rev": rev,
         "topics": topics,
-        "queue": [
-            {"topic": q["topic"], "node": q["node"], "kind": kind}
-            for kind, items in (("due", due_queue), ("ready", new_queue))
-            for q in items
-        ],
+        "queue": queue,
+        "meaning": {"on": search.on} if search else None,
         "waiting": len(stashed),
-        "grader": grader is not None,
+        "grader": grader is not None and getattr(grader, "ready", True),
+        "ai": {"name": grader.ai.name, "title": grader.ai.title} if getattr(grader, "ai", None) else None,
         "grading": sum(1 for t in topics for n in t["nodes"] if n.get("grading")),
         "home": cmd_home(store, argparse.Namespace(main=None)),
+        "where": describe_places(store),
         "planning": any(t.get("planning") or any(n.get("writing") for n in t["nodes"]) for t in topics),
     }
 
@@ -9494,7 +9939,8 @@ class MnemosyneStudyDockHandler(http.server.BaseHTTPRequestHandler):
     Serves the zoomable study canvas at `/` and the few addresses under `/api/` that it uses.
     """
     store: Optional["StateStore"] = None
-    # Set by scripts/dock.py. The engine itself starts no other programs, so without it answers wait for /review.
+    # Set by scripts/dock.py, with the AI chosen in the page. The engine itself starts no other programs,
+    # so without it answers wait for /review.
     grader: Optional[Any] = None
 
     def log_message(self, format: str, *args: Any) -> None:
@@ -9582,6 +10028,28 @@ class MnemosyneStudyDockHandler(http.server.BaseHTTPRequestHandler):
         if path == "/api/rev":
             self._send_json({"ok": True, "rev": dock_rev(self.store, self.grader)})
             return
+        if path == "/api/meaning":
+            search = getattr(self.grader, "meaning", None)
+            if not search:
+                self._send_json({"error": "This dock runs without an AI"}, 409)
+                return
+            asked = str((query.get("id") or [""])[0])
+            self._send_json({"ok": True, **(search.tried(int(asked)) if asked.isdigit() else search.state())})
+            return
+        if path == "/api/ai":
+            if not hasattr(self.grader, "ai_state"):
+                self._send_json({"error": "This dock runs without an AI"}, 409)
+                return
+            asked = str((urllib.parse.parse_qs(parsed.query).get("id") or [""])[0])
+            self._send_json({"ok": True, **(self.grader.tried_ai(int(asked)) if asked.isdigit() else self.grader.ai_state())})
+            return
+
+        if path == "/api/folders":
+            try:
+                self._send_json(list_folders(self.store, str((query.get("in") or [""])[0])))
+            except MnemosyneError as exc:
+                self._send_json({"error": exc.message}, 400)
+            return
 
         with self.store.lock():
             self.store.ensure_initialized()
@@ -9615,6 +10083,7 @@ class MnemosyneStudyDockHandler(http.server.BaseHTTPRequestHandler):
                             nd["stability"] = fsrs.s
                             nd["due"] = fsrs.due
                             nd["reps"] = fsrs.reps
+                            nd["sources"] = note_sources(self.store, nd.get("sources"))
                             nd["topic_slug"] = t_slug
                             nd["topic_title"] = t.get("title") or t_slug
                             nd["action"] = "review" if nd["is_due"] else ("encode" if nd["is_unlocked"] else "inspect")
@@ -9629,6 +10098,32 @@ class MnemosyneStudyDockHandler(http.server.BaseHTTPRequestHandler):
                 return
 
         self._send_json({"error": f"Not found: {path}"}, 404)
+
+    def _choose_places(self, body: Any) -> None:
+        """Changes where things are kept, and goes on there."""
+        if getattr(self.grader, "busy", False):
+            self._send_json({"error": "The AI is still working. Try again when it has finished."}, 409)
+            return
+        asked = {key: body.get(key) for key in ("notes", "data", "private", "main")}
+        if not all(value is None or isinstance(value, str) for key, value in asked.items() if key != "private") or not (
+            asked["private"] is None or isinstance(asked["private"], list)
+        ):
+            self._send_json({"error": "Folders are given as text"}, 400)
+            return
+        try:
+            told = cmd_where(self.store, argparse.Namespace(**asked))
+            if any(value is not None for value in asked.values()):
+                gate = VaultGate(repo_root=self.store.gate.repo_root)
+                MnemosyneStudyDockHandler.store = StateStore(gate, self.store.lock_timeout_s)
+                if hasattr(self.grader, "moved"):
+                    self.grader.moved()
+        except MnemosyneError as exc:
+            self._send_json({"error": exc.message}, 400)
+            return
+        except OSError as exc:
+            self._send_json({"error": str(exc)}, 400)
+            return
+        self._send_json(told)
 
     def do_POST(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
@@ -9648,6 +10143,17 @@ class MnemosyneStudyDockHandler(http.server.BaseHTTPRequestHandler):
             self._send_json({"error": f"Invalid JSON payload: {exc}"}, 400)
             return
 
+        if path == "/api/where":
+            self._choose_places(body)
+            return
+        if path == "/api/meaning":
+            search = getattr(self.grader, "meaning", None)
+            if not search or not isinstance(body, dict):
+                self._send_json({"error": "This dock runs without an AI"}, 409)
+                return
+            self._send_json({"ok": True, **search.change(body)})
+            return
+
         with self.store.lock():
             self.store.ensure_initialized()
             if path == "/api/stash":
@@ -9655,7 +10161,7 @@ class MnemosyneStudyDockHandler(http.server.BaseHTTPRequestHandler):
                     t_slug = body.get("topic")
                     n_id = body.get("node")
                     node_obj = None
-                    if t_slug and self.store.state_path("topics", f"{t_slug}.json").exists():
+                    if t_slug and self.store.has("topics", f"{t_slug}.json"):
                         t_data = self.store.load_topic(t_slug)
                         node_obj = next((n for n in t_data.get("nodes", []) if n.get("id") == n_id), None)
                     rec = StashEngine.create_record(body, node_lookup=node_obj)
@@ -9678,7 +10184,7 @@ class MnemosyneStudyDockHandler(http.server.BaseHTTPRequestHandler):
 
             if path == "/api/tutor":
                 if not self.grader:
-                    self._send_json({"error": "This dock runs without Claude, so nobody can reply"}, 409)
+                    self._send_json({"error": "This dock runs without an AI, so nobody can reply"}, 409)
                     return
                 try:
                     nodes = self.store.load_topic(str(body.get("topic"))).get("nodes", [])
@@ -9695,7 +10201,7 @@ class MnemosyneStudyDockHandler(http.server.BaseHTTPRequestHandler):
 
             if path == "/api/grade":
                 if not self.grader:
-                    self._send_json({"error": "This dock has no grader. Run /review in Claude."}, 409)
+                    self._send_json({"error": "This dock has no grader. Run /review in Claude Code."}, 409)
                     return
                 wanted = [
                     r["sid"] for r in self.store.read_jsonl("stash.jsonl")
@@ -9725,7 +10231,7 @@ class MnemosyneStudyDockHandler(http.server.BaseHTTPRequestHandler):
                     return
                 slug = slug_of(title, "topic")
                 try:
-                    if self.store.state_path("topics", f"{slug}.json").exists():
+                    if self.store.has("topics", f"{slug}.json"):
                         self._send_json({"error": f"you already have the topic {slug!r}"}, 409)
                         return
                     # Its folder in the vault is chosen with the plan, so nothing is written there yet
@@ -9752,10 +10258,20 @@ class MnemosyneStudyDockHandler(http.server.BaseHTTPRequestHandler):
                     self._send_json({"error": str(exc)}, 400)
                 return
 
+            if path == "/api/ai":
+                if not hasattr(self.grader, "try_ai"):
+                    self._send_json({"error": "This dock runs without an AI"}, 409)
+                    return
+                try:
+                    self._send_json({"ok": True, **self.grader.try_ai(body)})
+                except ValueError as exc:
+                    self._send_json({"error": str(exc)}, 400)
+                return
+
             if path == "/api/plan":
                 # Plans an empty topic, or writes the lessons that a planned topic still lacks
                 if not self.grader:
-                    self._send_json({"error": "this dock runs without Claude"}, 409)
+                    self._send_json({"error": "this dock runs without an AI"}, 409)
                     return
                 try:
                     self.grader.planner.ask(self.store, str(body.get("topic") or ""))
@@ -9951,6 +10467,188 @@ def cmd_model(store: StateStore, args: argparse.Namespace) -> Dict[str, Any]:
         return {"ok": True, "model": model}
 
 
+def obsidian_link(store: StateStore, note: str) -> Optional[str]:
+    """The address that opens a note in Obsidian, or None when the notes folder is in no Obsidian vault."""
+    root = store.gate.vault_root
+    vault = next((folder for folder in (root, *root.parents) if (folder / ".obsidian").is_dir()), None)
+    if vault is None:
+        return None
+    file = (root / note).relative_to(vault).as_posix()
+    return f"obsidian://open?vault={urllib.parse.quote(vault.name, safe='')}&file={urllib.parse.quote(file, safe='')}"
+
+
+def describe_places(store: StateStore) -> Dict[str, Any]:
+    """Where everything is kept, without the password of a database."""
+    gate = store.gate
+    if gate.database:
+        import mnemosyne_storage
+
+        scheme = gate.database.split(":", 1)[0].lower()
+        kind, data = "postgresql" if scheme.startswith("postgres") else scheme, mnemosyne_storage.redact_url(gate.database)
+    else:
+        kind, data = "folder", str(store.state_dir)
+    return {
+        "notes": str(gate.vault_root),
+        "folder": store.home(),
+        "data": data,
+        "data_kind": kind,
+        "data_in_notes": not gate.database and store.state_dir.is_relative_to(gate.vault_root),
+        "private": list(gate.private),
+        "fixed": gate.given,  # folders that were given from outside cannot be changed from here
+    }
+
+
+def _repoint(store: StateStore, old: str, new: str) -> None:
+    """Writes the new place of the Mnemosyne folder into the paths that topics hold."""
+    for slug in store.list_topic_slugs():
+        topic = store.load_topic(slug)
+        for node in topic["nodes"]:
+            for place, key in ((node.get("obsidian") or {}, "note_path"), (node.get("obsidian") or {}, "fleeting_path"), (node, "artifact")):
+                if isinstance(place.get(key), str) and place[key].startswith(f"{old}/"):
+                    place[key] = new + place[key][len(old):]
+        store.save_topic(topic)
+
+
+def _place_note(store: StateStore) -> Dict[str, Any]:
+    """`lineage`: copies of the same data share it. `left`: what was there when the data was carried away."""
+    note = store.read_json("place.json", quarantine=False)
+    return note if isinstance(note, dict) else {}
+
+
+def _digest(everything: Dict[str, Any]) -> str:
+    data = {name: value for name, value in everything.items() if name != "place.json"}
+    return hashlib.sha256(json.dumps(data, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def _something_in(folder: Path) -> bool:
+    return folder.is_dir() and any(folder.iterdir())
+
+
+def cmd_where(store: StateStore, args: argparse.Namespace) -> Dict[str, Any]:
+    """
+    Shows where notes and progress data are kept, or changes it. Progress data is copied to its new place,
+    and the old copy stays. Going back to such a copy replaces it with the data of now. Other data that is
+    found in the new place is used as it is.
+    """
+    notes, data, private, main = (getattr(args, key, None) for key in ("notes", "data", "private", "main"))
+    if notes is None and data is None and private is None and main is None:
+        return {"ok": True, **describe_places(store)}
+    if store.gate.given:
+        raise ValidationError("The folders of this run were given by --vault, --state-dir or MNEMOSYNE_ variables. Change them there.")
+
+    config = dict(Places.read())
+    old_root, old_home = store.gate.vault_root, store.home()
+    root = old_root if not str(notes or "").strip() else Path(str(notes).strip()).expanduser()
+    if not root.is_absolute() or not root.is_dir():
+        raise ValidationError(f"There is no folder {str(notes)!r}. Give a full path to a folder that exists.")
+    root = root.resolve()
+    moving = root != old_root
+    config["notes"] = str(root)
+    if private is None:
+        kept = list(store.gate.private)
+        if (root / EARLIER_DATA / "learner-model.json").is_file():
+            # The folder that is moved to relied on this. Only a list that is given here takes it away
+            kept += [p for p in EARLIER_PRIVATE if p not in kept and (moving or "private" not in config)]
+        if kept or "private" in config:  # an empty list is only saved when it was chosen
+            config["private"] = kept
+    else:
+        config["private"] = [p for p in (str(x).strip().strip("/") for x in private) if p]
+    if data is not None:
+        config["data"] = data.strip() if Places.is_url(data) or not data.strip() else str(Path(data.strip()).expanduser().resolve())
+    elif moving and not store.gate.database and store.state_dir.is_relative_to(old_root):
+        config["data"] = ""  # data that travelled with the notes goes on doing so
+    elif not config.get("data") and (
+        store.gate.database or store.state_dir != old_root / (EARLIER_DATA if store.gate.earlier else DATA_IN_NOTES)
+    ):
+        config["data"] = store.gate.database or str(store.state_dir)
+    if not config.get("data"):
+        config.pop("data", None)
+
+    gate = VaultGate(config=config, repo_root=store.gate.repo_root)
+    new = StateStore(gate, store.lock_timeout_s)
+    same = (gate.database, gate.state_dir) == (store.gate.database, store.gate.state_dir)
+    if same and new.db:
+        new.db = store.db  # one connection: two would wait for each other
+    done: List[str] = []
+    # A place that holds nothing is not written to, not even a lock
+    with store.lock() if store.has("learner-model.json") else new.lock():
+        used = new.has("learner-model.json")
+        mine = {} if same else store.everything()
+        there = new.everything() if used and not same else {}
+        note = _place_note(new) if there else {}
+        lineage = _place_note(store).get("lineage") or uuid.uuid4().hex
+        # A copy that was left behind, and that nobody has used since, is not other data
+        leftover = bool(there) and note.get("lineage") == lineage and note.get("left") == _digest(there)
+        theirs = used and not same and not leftover
+        everything = {} if theirs else mine
+        # The notes are checked before anything is copied
+        data_home = new.home() if theirs else old_home
+        new_home = data_home
+        if main is not None:
+            main = "/".join(part.strip() for part in str(main).split("/") if part.strip())
+            new_home = home_in(main)
+            VaultGate._check_parts_for_sanctuary(Path(new_home))
+            gate._check_private(Path(new_home))
+            if any(part.startswith(".") for part in main.split("/")) or not (gate.vault_root / main).is_dir():
+                raise ValidationError(f"There is no folder {main!r} in the notes folder.")
+        source, target = old_root / old_home, gate.vault_root / new_home
+        move = (moving or (main is not None and new_home != old_home)) and source != target and _something_in(source)
+        if move and target.is_relative_to(source):
+            raise ValidationError("The Mnemosyne folder cannot be inside itself.")
+        if move and _something_in(target):
+            raise ValidationError(f"There is already a folder {str(target)!r} with something in it.")
+        if everything:
+            with new.lock():
+                new.forget(name for name in there if name not in everything)
+                new.put(everything)
+                new.write_json({"lineage": lineage}, "place.json")
+            store.write_json({"lineage": lineage, "left": _digest(mine)}, "place.json")
+            done.append("The progress data was copied. The old copy is still there.")
+        elif theirs:
+            done.append("There is other progress data there, so that is used. What you had stays where it was."
+                        if store.list_topic_slugs() else "The progress data that is there is used.")
+        model = new.ensure_initialized()
+        if main is not None:
+            model["settings"]["main_folder"] = main
+            new.write_json(model, "learner-model.json")
+            new.home()
+        if move:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if target.is_dir():
+                target.rmdir()
+            try:
+                source.rename(target)
+                done.append("Your Mnemosyne folder was moved there.")
+            except OSError:
+                shutil.copytree(source, target)  # another disk
+                done.append("Your Mnemosyne folder was copied there. The old one is still where it was.")
+        if new_home != data_home:
+            _repoint(new, data_home, new_home)
+        Places.write(config)
+    if new.list_topic_slugs():
+        cmd_synthesize(new, argparse.Namespace(topic=None, all_nodes=False, no_anki=True))
+    return {"ok": True, **describe_places(new), "done": done}
+
+
+def list_folders(store: StateStore, at: str) -> Dict[str, Any]:
+    """The folders inside a folder, for the page to choose one. Hidden and private ones are left out."""
+    where = Path(at).expanduser() if at.strip() else store.gate.vault_root
+    if not where.is_absolute() or not where.is_dir():
+        raise ValidationError(f"There is no folder {at!r}.")
+    where = where.resolve()
+    VaultGate._check_parts_for_sanctuary(where)
+    store.gate._check_private(where)
+    try:
+        names = sorted(
+            (p.name for p in where.iterdir()
+             if not p.name.startswith(".") and p.name != HOME_NAME and p.is_dir() and not store.gate.is_private(p)),
+            key=str.lower,
+        )
+    except PermissionError:
+        raise ValidationError(f"You may not look inside {str(where)!r}.") from None
+    return {"ok": True, "at": str(where), "parent": str(where.parent), "folders": names}
+
+
 def cmd_home(store: StateStore, args: argparse.Namespace) -> Dict[str, Any]:
     """Shows the Mnemosyne folder, or puts it inside another main folder and takes everything along."""
     main = getattr(args, "main", None)
@@ -9962,6 +10660,7 @@ def cmd_home(store: StateStore, args: argparse.Namespace) -> Dict[str, Any]:
             main = "/".join(part.strip() for part in main.split("/") if part.strip())
             new = home_in(main)
             VaultGate._check_parts_for_sanctuary(Path(new))
+            store.gate._check_private(Path(new))
             if any(part.startswith(".") for part in main.split("/")) or not (root / main).is_dir():
                 raise ValidationError(f"There is no folder {main!r} in the vault.")
             if f"{main}/".startswith(f"{old}/"):
@@ -9979,13 +10678,7 @@ def cmd_home(store: StateStore, args: argparse.Namespace) -> Dict[str, Any]:
                 # Saved at once, so that notes and setting still agree if something stops this
                 model["settings"]["main_folder"] = main
                 store.write_json(model, "learner-model.json")
-                for slug in store.list_topic_slugs():
-                    topic = store.load_topic(slug)
-                    for node in topic["nodes"]:
-                        for place, key in ((node.get("obsidian") or {}, "note_path"), (node.get("obsidian") or {}, "fleeting_path"), (node, "artifact")):
-                            if isinstance(place.get(key), str) and place[key].startswith(f"{old}/"):
-                                place[key] = new + place[key][len(old):]
-                    store.save_topic(topic)
+                _repoint(store, old, new)
             model["settings"]["main_folder"] = main
             store.write_json(model, "learner-model.json")
             if store.list_topic_slugs():
@@ -9995,12 +10688,12 @@ def cmd_home(store: StateStore, args: argparse.Namespace) -> Dict[str, Any]:
         return {
             "ok": True,
             "folder": store.home(),
-            "main": chosen if isinstance(chosen, str) else DEFAULT_MAIN_FOLDER,
+            "main": chosen if isinstance(chosen, str) else store.default_main(),
             "chosen": isinstance(chosen, str),
             "choices": sorted(
                 p.name for p in root.iterdir()
                 if p.is_dir() and not p.name.startswith(".") and p.name != HOME_NAME
-                and VaultGate._normalize_part(p.name) not in _SANCTUARY_PARTS
+                and not store.gate.is_private(p.name)
             ) if root.is_dir() else [],
         }
 
@@ -10170,13 +10863,15 @@ def cmd_selftest(_store: StateStore, _args: argparse.Namespace) -> Dict[str, Any
                 "99 - Meta/00 - Templates",
             ):
                 (test_vault / d).mkdir(parents=True, exist_ok=True)
+            # An installation from before `where`: its data in the vault is what says so
+            (test_state / "learner-model.json").write_text("{}", encoding="utf-8")
 
-            gate = VaultGate(vault_override=test_vault, state_override=test_state, repo_root=src_path.parent.parent)
+            gate = VaultGate(vault_override=test_vault, state_override=test_state, repo_root=src_path.parent.parent, config={})
             store = StateStore(gate, lock_timeout_s=0.25)
 
             check(gate.vault_root == test_vault, "VaultGate resolves isolated test_vault", "vaultgate")
             check(gate.state_dir == test_state, "VaultGate resolves isolated test_state", "vaultgate")
-            check(gate.mirror_state_dir is None, "Isolated test_vault disables real repo state mirror", "vaultgate")
+            check(gate.private == ("05 - Fleeting",) and gate.old_roots == ("02 - Areas", "04 - Permanent"), "An earlier installation keeps its private folder and old topic folders", "vaultgate")
 
             # ------------------------------------------------------------------
             # 2. VaultGate Sanctuary & Traversal Guards (Exit Code 2)
@@ -10280,7 +10975,7 @@ def cmd_selftest(_store: StateStore, _args: argparse.Namespace) -> Dict[str, Any
                     f"Invalid slug {bad_slug!r} raises ValidationError (1)",
                     "vaultgate",
                 )
-            for sec_slug in ("../escape", "05 - Fleeting", ".git", ".obsidian", "a/b", "a\\b"):
+            for sec_slug in ("../escape", ".git", ".obsidian", "a/b", "a\\b"):
                 check_raises(
                     lambda s=sec_slug: VaultGate.validate_slug(s),
                     SanctuaryViolationError,
@@ -11138,7 +11833,7 @@ def cmd_selftest(_store: StateStore, _args: argparse.Namespace) -> Dict[str, Any
             for old in ("02 - Areas/Design/Color", "04 - Permanent/Design/Color", "02 - Areas/Mnemosyne/Design/Color", "Design/Color"):
                 check(topic_folder("H", {"slug": "s", "folder": old}) == "H/Design/Color", "A folder from before is a place inside the Mnemosyne folder", "md_sync")
             check(raft_home.parent.parent == test_vault / "02 - Areas" / "Mnemosyne", "A topic lives in the Mnemosyne folder", "md_sync")
-            for wrong in ("05 - Fleeting/x", "02 - Areas", "02 - Areas/../x", "/02 - Areas/x", "02 - Areas//x", "a/.git", 3):
+            for wrong in ("02 - Areas", "02 - Areas/../x", "/02 - Areas/x", "02 - Areas//x", "a/.git", 3):
                 check_raises(lambda w=wrong: DAGEngine.validate_and_sort_dag({"slug": "f", "folder": w, "nodes": [{"id": "a", "unconditional_truth": "U", "motivated_discovery": "M", "claim": "C", "probe": "Q?", "rubric": ["r"]}]}), ValidationError, 1, f"The folder {wrong!r} is rejected", "md_sync")
             old_place = test_vault / "04 - Permanent" / "Consensus Step 6.md"
             old_place.parent.mkdir(parents=True, exist_ok=True)
@@ -11166,9 +11861,11 @@ def cmd_selftest(_store: StateStore, _args: argparse.Namespace) -> Dict[str, Any
             home_vault = tmp_root / "HomeVault"
             for d in ("02 - Areas/Design/Color", "03 - Resources", "04 - Permanent", "05 - Fleeting"):
                 (home_vault / d).mkdir(parents=True)
-            hs = StateStore(VaultGate(vault_override=home_vault, state_override=tmp_root / "home_state", repo_root=src_path.parent.parent), lock_timeout_s=0.25)
+            (home_vault / "99 - Meta/mnemosyne-state").mkdir(parents=True)
+            (home_vault / "99 - Meta/mnemosyne-state/learner-model.json").write_text("{}", encoding="utf-8")
+            hs = StateStore(VaultGate(vault_override=home_vault, state_override=tmp_root / "home_state", repo_root=src_path.parent.parent, config={}), lock_timeout_s=0.25)
             hs.ensure_initialized()
-            check(sorted(p.name for p in home_vault.iterdir()) == ["02 - Areas", "03 - Resources", "04 - Permanent", "05 - Fleeting"], "Starting makes no folders in the vault", "md_sync")
+            check(sorted(p.name for p in home_vault.iterdir()) == ["02 - Areas", "03 - Resources", "04 - Permanent", "05 - Fleeting", "99 - Meta"], "Starting makes no folders in the vault", "md_sync")
             hs.save_topic({"slug": "hue", "title": "Hue", "folder": "02 - Areas/Design/Color/Hue", "nodes": [
                 {"id": "a", "title": "1 Red", "claim": "C", "probe": "Q?", "rubric": ["r"], "edges": {"requires": []}, "state": "learning", "implicit_credit": True,
                  "lesson": {"idea": "I", "drawing": "<svg/>"}, "obsidian": {"note_path": "02 - Areas/Design/Color/Hue/1 Red.md"}}]})
@@ -11181,7 +11878,7 @@ def cmd_selftest(_store: StateStore, _args: argparse.Namespace) -> Dict[str, Any
             (before_home / "1 Red.md").write_text(f"---\ntitle: \"1 Red\"\n---\n\n# 1 Red\n\n{_MANAGED_START}\nold\n{_MANAGED_END}\n\nMY NOTE TEXT\n", encoding="utf-8")
             (before_home.parent / "mine.md").write_text("mine", encoding="utf-8")
             shown = cmd_home(hs, argparse.Namespace(main=None))
-            check(shown["chosen"] is False and shown["folder"] == "02 - Areas/Mnemosyne" and shown["choices"] == ["02 - Areas", "03 - Resources", "04 - Permanent"], "The dock can offer the main folders", "md_sync")
+            check(shown["chosen"] is False and shown["folder"] == "02 - Areas/Mnemosyne" and shown["choices"] == ["02 - Areas", "03 - Resources", "04 - Permanent", "99 - Meta"], "The dock can offer the main folders", "md_sync")
             check(cmd_home(hs, argparse.Namespace(main="02 - Areas"))["chosen"] is True, "The main folder is chosen", "md_sync")
             now_home = home_vault / "02 - Areas/Mnemosyne/Design/Color/Hue"
             found = sorted(p.relative_to(now_home).as_posix() for p in now_home.rglob("*") if p.is_file())
@@ -11203,6 +11900,187 @@ def cmd_selftest(_store: StateStore, _args: argparse.Namespace) -> Dict[str, Any
             for main in ("05 - Fleeting", ".obsidian"):
                 check_raises(lambda m=main: cmd_home(hs, argparse.Namespace(main=m)), SanctuaryViolationError, 2, "A private folder cannot be the main folder", "vaultgate")
             check(hs.home() == "Mnemosyne", "A folder that was refused changes nothing", "md_sync")
+
+            # ------------------------------------------------------------------
+            # A new installation, data in a database, and moving things
+            # ------------------------------------------------------------------
+            folders = ("MNEMOSYNE_CONFIG_DIR", "MNEMOSYNE_VAULT_PATH", "MNEMOSYNE_STATE_DIR", "MNEMOSYNE_DATABASE_URL")
+            saved_folders = {k: os.environ.pop(k, None) for k in folders}
+            os.environ["MNEMOSYNE_CONFIG_DIR"] = str(tmp_root / "config")
+            try:
+                first = tmp_root / "Notes"
+                for d in ("05 - Fleeting", "Secret", "Area/Secret", "Area/Open"):
+                    (first / d).mkdir(parents=True)
+                def now() -> StateStore:
+                    return StateStore(VaultGate(repo_root=src_path.parent.parent), lock_timeout_s=0.25)
+                def where(st: StateStore, **change: Any) -> Dict[str, Any]:
+                    return cmd_where(st, argparse.Namespace(**{"notes": None, "data": None, "private": None, **change}))
+                Places.write({"notes": str(first)})
+                fs = now()
+                check(fs.state_dir == first / ".mnemosyne" and fs.home() == "Mnemosyne", "A new installation keeps everything in its notes folder", "vaultgate")
+                check(fs.gate.private == () and fs.gate.old_roots == (), "A new installation knows no folder names", "vaultgate")
+                fs.ensure_initialized()
+                check(fs.gate.validate_path(first / "05 - Fleeting/x.md", mode="r", require_in_vault=True).name == "x.md", "No folder is private until it is said to be", "vaultgate")
+                for other in ("Area/Open/x.md", "x.md"):
+                    check_raises(lambda p=other: fs.gate.validate_path(first / p, mode="w", require_in_vault=True), SanctuaryViolationError, 2, "Only the Mnemosyne folder is written", "vaultgate")
+                check(where(fs)["data_in_notes"] is True and where(fs)["data_kind"] == "folder", "'where' tells what is where", "cli_extras")
+
+                told = where(fs, private=["Secret", "/Area/Open/", ""])
+                check(told["private"] == ["Secret", "Area/Open"], "Private folders are chosen", "vaultgate")
+                fs = now()
+                for kept in ("Secret/x.md", "Area/Secret/x.md", "Area/secret./x.md", "Area/Open/x.md", "Mnemosyne/Secret/x.md"):
+                    for mode in ("r", "w"):
+                        check_raises(lambda p=kept, m=mode: fs.gate.validate_path(first / p, mode=m, require_in_vault=True), SanctuaryViolationError, 2, f"A private folder is not opened: {kept}", "vaultgate")
+                check(fs.gate.validate_path(first / "Other/Area/Open.md", mode="r", require_in_vault=True).name == "Open.md", "A place with two names is private only where it is", "vaultgate")
+                check(fs.state_dir == first / ".mnemosyne", "Choosing private folders moves nothing", "vaultgate")
+
+                note = "Mnemosyne/Art/Hue/1 Red.md"
+                (first / note).parent.mkdir(parents=True)
+                (first / note).write_text("red", encoding="utf-8")
+                fs.save_topic({"slug": "hue", "title": "Hue", "folder": "Art/Hue", "nodes": [
+                    {"id": "red", "title": "1 Red", "claim": "C", "probe": "Q?", "rubric": ["r"], "edges": {"requires": []}, "state": "new"}]})
+                fs.append_jsonl({"sid": "r1"}, "receipts", "hue.jsonl")
+                fs.write_jsonl([{"sid": "s1"}], "stash.jsonl")
+
+                url = f"sqlite:///{tmp_root}/data.db"
+                told = where(fs, data=url)
+                check(told["data_kind"] == "sqlite" and told["done"] and told["data_in_notes"] is False, "The data goes to a database", "lock_io")
+                db = now()
+                check(db.db is not None and db.list_topic_slugs() == ["hue"] and db.load_topic("hue")["title"] == "Hue", "Topics are read from the database", "lock_io")
+                check(db.read_jsonl("receipts", "hue.jsonl") == [{"sid": "r1"}] and db.read_jsonl("stash.jsonl") == [{"sid": "s1"}], "Logs are read from the database", "lock_io")
+                check(db.names("receipts", ".jsonl") == ["hue"] and db.has("topics", "hue.json") and not db.has("topics", "no.json"), "The database lists and finds its entries", "lock_io")
+                check((first / ".mnemosyne/topics/hue.json").is_file(), "The old copy stays", "lock_io")
+                if os.name == "posix":
+                    check(Places.file().stat().st_mode & 0o777 == 0o600 and (tmp_root / "data.db").stat().st_mode & 0o777 == 0o600, "Config and database are the owner's only", "lock_io")
+                before = db.stamp()
+                with db.lock():
+                    with db.lock():
+                        db.save_topic({**db.load_topic("hue"), "goal": "g"})
+                check(db.stamp() != before, "A changed topic changes the stamp", "lock_io")
+                try:
+                    with db.lock():
+                        db.write_json({"changed": True}, "misconceptions.json")
+                        raise KeyError("stop")
+                except KeyError:
+                    pass
+                check(db.read_json("misconceptions.json") == [], "What fails inside a lock is not saved", "lock_io")
+                clash = db.snapshot_conflict("hue", "red", "mine")
+                check(clash.startswith("Mnemosyne/Conflicts/") and (first / clash).read_text(encoding="utf-8") == "mine", "A conflict copy is a file in the notes", "lock_io")
+                check(where(db, data=url)["done"] == [], "The same place again changes nothing", "lock_io")
+
+                plain = tmp_root / "PlainData"
+                told = where(db, data=str(plain))
+                fs = now()
+                check(fs.db is None and fs.state_dir == plain and fs.load_topic("hue")["goal"] == "g", "The data comes back to a folder", "lock_io")
+                check(fs.read_jsonl("receipts", "hue.jsonl") == [{"sid": "r1"}], "with its logs", "lock_io")
+
+                second = tmp_root / "Elsewhere"
+                second.mkdir()
+                for bad in (str(tmp_root / "missing"), "relative/folder"):
+                    check_raises(lambda b=bad: where(fs, notes=b), ValidationError, 1, "A wrong notes folder is refused", "vaultgate")
+                told = where(fs, notes=str(second))
+                fs = now()
+                check(fs.gate.vault_root == second and (second / note).read_text(encoding="utf-8") == "red" and not (first / "Mnemosyne").exists(), "The Mnemosyne folder moves with the notes", "md_sync")
+                check(fs.state_dir == plain and fs.gate.private == ("Secret", "Area/Open"), "The data and the private folders stay", "md_sync")
+
+                told = where(fs, data="")
+                fs = now()
+                check(fs.state_dir == second / ".mnemosyne" and fs.list_topic_slugs() == ["hue"], "The data goes back into the notes folder", "lock_io")
+                url2 = f"sqlite:///{tmp_root}/again.db"
+                where(fs, data=url2)
+                db2 = now()
+                db2.save_topic({**db2.load_topic("hue"), "goal": "newer"})
+                db2.write_jsonl([], "stash.jsonl")
+                told = where(db2, data="")
+                fs = now()
+                check(fs.load_topic("hue")["goal"] == "newer" and fs.read_jsonl("stash.jsonl") == [] and "copied" in told["done"][0], "Going back to a left copy brings the data of now", "lock_io")
+                where(fs, data=url2)
+                check(now().load_topic("hue")["goal"] == "newer", "and so does a database that was left", "lock_io")
+                where(now(), data="")
+                fs = now()
+                others = tmp_root / "OtherData"
+                other = StateStore(VaultGate(vault_override=second, state_override=others, repo_root=src_path.parent.parent, config={}))
+                other.ensure_initialized()
+                other.save_topic({"slug": "theirs", "title": "Theirs", "nodes": []})
+                told = where(fs, data=str(others))
+                check(now().list_topic_slugs() == ["theirs"] and "other progress data" in told["done"][0], "Data that was there before is used as it is", "lock_io")
+                where(now(), data="")
+                fs = now()
+                check(fs.list_topic_slugs() == ["hue"] and fs.load_topic("hue")["goal"] == "newer", "and what was left for it comes back", "lock_io")
+                left = tmp_root / "again.db"
+                used_since = StateStore(VaultGate(vault_override=second, config={"notes": str(second), "data": url2}, repo_root=src_path.parent.parent))
+                used_since.save_topic({**used_since.load_topic("hue"), "goal": "used elsewhere"})
+                where(fs, data=url2)
+                check(left.is_file() and now().load_topic("hue")["goal"] == "used elsewhere", "A copy that was used since is not written over", "lock_io")
+                where(now(), data="")
+                fs = now()
+
+                third = tmp_root / "Third"
+                third.mkdir()
+                where(fs, notes=str(third))
+                fs = now()
+                check(fs.state_dir == third / ".mnemosyne" and fs.list_topic_slugs() == ["hue"] and (third / note).is_file(), "Data in the notes travels with them", "lock_io")
+
+                fourth = tmp_root / "Fourth"
+                (fourth / "Study").mkdir(parents=True)
+                told = where(fs, notes=str(fourth), main="Study")
+                fs = now()
+                check(told["folder"] == "Study/Mnemosyne" and (fourth / "Study/Mnemosyne/Art/Hue/1 Red.md").is_file(), "The main folder can be chosen with the notes folder", "md_sync")
+                for bad in ("missing", "../Notes", "Study/Mnemosyne", "Secret"):
+                    check_raises(lambda b=bad: where(fs, main=b), (ValidationError, SanctuaryViolationError)[bad == "Secret"], 1 + (bad == "Secret"), f"A wrong main folder is refused: {bad}", "vaultgate")
+                real_rename = Path.rename
+                def other_disk(self: Path, target: Any) -> Path:
+                    raise OSError("another disk")
+                Path.rename = other_disk  # type: ignore[method-assign]
+                try:
+                    told = where(fs, notes=str(third), main="")
+                finally:
+                    Path.rename = real_rename  # type: ignore[method-assign]
+                fs = now()
+                check((third / note).is_file() and (fourth / "Study/Mnemosyne/Art/Hue/1 Red.md").is_file() and "copied" in told["done"][-1], "To another disk the folder is copied, and the old one stays", "md_sync")
+                check([f for f in list_folders(fs, str(third))["folders"]] == [] and list_folders(fs, str(first))["folders"] == ["05 - Fleeting", "Area"], "The page lists folders, without the private and hidden ones", "vaultgate")
+                check_raises(lambda: list_folders(fs, str(first / "Secret")), SanctuaryViolationError, 2, "A private folder is not listed", "vaultgate")
+
+                (first / "Mnemosyne").mkdir()
+                (first / "Mnemosyne/own.md").write_text("own", encoding="utf-8")
+                kept_bytes = (third / ".mnemosyne/topics/hue.json").read_bytes()
+                check_raises(lambda: where(fs, notes=str(first), data=str(tmp_root / "new_data")), ValidationError, 1, "A Mnemosyne folder is never merged into another", "md_sync")
+                check(not (tmp_root / "new_data/learner-model.json").exists() and now().gate.vault_root == third and (third / ".mnemosyne/topics/hue.json").read_bytes() == kept_bytes, "and nothing was changed", "md_sync")
+
+                # Pointing a new setup at the folder of an earlier one must not open what was private there
+                earlier = tmp_root / "EarlierNotes"
+                (earlier / "05 - Fleeting").mkdir(parents=True)
+                (earlier / "99 - Meta/mnemosyne-state").mkdir(parents=True)
+                (earlier / "99 - Meta/mnemosyne-state/learner-model.json").write_text("{}", encoding="utf-8")
+                for name, start in (("none yet", {}), ("an empty list", {"notes": str(tmp_root / "Blank"), "private": []}), ("another folder", {"notes": str(tmp_root / "Blank")})):
+                    (tmp_root / "Blank").mkdir(exist_ok=True)
+                    keep = Places.file().read_text(encoding="utf-8")
+                    Places.write(start)
+                    home_before = os.environ.get("HOME")
+                    os.environ["HOME"] = str(tmp_root / "Blank")  # where a setup without a config starts
+                    try:
+                        told = where(now(), notes=str(earlier))
+                    finally:
+                        if home_before is None:
+                            os.environ.pop("HOME")
+                        else:
+                            os.environ["HOME"] = home_before
+                    check(told["private"] == ["05 - Fleeting"] and now().gate.is_private(earlier / "05 - Fleeting/a.md"), f"An earlier setup stays private, coming from {name}", "vaultgate")
+                    check(not (tmp_root / "Blank/.mnemosyne").exists(), "and nothing is left where there was nothing", "lock_io")
+                    Places.file().write_text(keep, encoding="utf-8")
+                check(where(now(), private=[])["private"] == [], "A list that is given is what counts", "vaultgate")
+
+                outside = StateStore(VaultGate(vault_override=third, repo_root=src_path.parent.parent))
+                check_raises(lambda: where(outside, data=str(plain)), ValidationError, 1, "Folders that were given from outside are not changed", "cli_extras")
+                check_raises(lambda: StateStore(VaultGate(config={"notes": str(third), "data": "mysql://x/y"}, repo_root=src_path.parent.parent)), StorageError, 1, "An unknown database is refused", "lock_io")
+                check(VaultGate(vault_override=first, config={"notes": str(third), "data": url}, repo_root=src_path.parent.parent).database is None, "Another notes folder does not use this database", "lock_io")
+                Places.file().write_text("{", encoding="utf-8")
+                check_raises(lambda: now(), ValidationError, 1, "A config that cannot be read stops the engine", "vaultgate")
+            finally:
+                for k in folders:
+                    os.environ.pop(k, None)
+                    if saved_folders[k] is not None:
+                        os.environ[k] = saved_folders[k]
 
             # ------------------------------------------------------------------
             # Learning rules: what a wrong answer, one right answer and a harder question may change
@@ -11617,8 +12495,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         prog="mnemosyne.py",
         description="Mnemosyne Deterministic CLI-First FSRS-4.5 & Zettelkasten Study Engine",
     )
-    parser.add_argument("--vault", dest="vault", default=None, help="Override Obsidian Vault root path")
-    parser.add_argument("--state-dir", dest="state_dir", default=None, help="Override state ledger directory")
+    parser.add_argument("--vault", dest="vault", default=None, help="Notes folder for this run (see 'where')")
+    parser.add_argument("--state-dir", dest="state_dir", default=None, help="Progress data folder for this run (see 'where')")
 
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -11790,6 +12668,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_md = sub.add_parser("model", help="Inspect or update learner-model.json settings")
     p_md.add_argument("--set", action="append", default=None, help="key=value setting assignment")
 
+    p_wh = sub.add_parser("where", help="Show or choose where notes and progress data are kept")
+    p_wh.add_argument("--notes", default=None, help="Folder for your notes: any folder, an Obsidian vault too")
+    p_wh.add_argument("--data", default=None, help="Folder or database for progress data: a path, sqlite:///path.db or postgresql://...; empty for inside the notes folder")
+    p_wh.add_argument("--main", default=None, help="Folder inside the notes folder that holds the Mnemosyne folder; empty for the top")
+    p_wh.add_argument("--private", nargs="*", default=None, help="Folders in the notes folder that are never opened (replaces the list)")
+
     p_ho = sub.add_parser("home", help="Show the Mnemosyne folder of the vault, or put it in another main folder")
     p_ho.add_argument("--main", default=None, help="The main folder, like '02 - Areas'; an empty text is the top of the vault")
 
@@ -11831,6 +12715,7 @@ COMMAND_DISPATCH: Dict[str, Callable[[StateStore, argparse.Namespace], Any]] = {
     "synthesize": cmd_synthesize,
     "inbox": cmd_inbox,
     "home": cmd_home,
+    "where": cmd_where,
     "artifact": cmd_artifact,
     "verify-expr": cmd_verify_expr,
     "retention": cmd_retention,
@@ -11872,6 +12757,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return int(ExitCode.OK)
 
         gate = VaultGate(vault_override=args.vault, state_override=args.state_dir)
+        gate.given = gate.given or bool(args.vault or args.state_dir)
         store = StateStore(gate)
         handler = COMMAND_DISPATCH.get(args.command)
         if handler is None:

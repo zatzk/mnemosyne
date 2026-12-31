@@ -26,7 +26,7 @@ if [ -z "$MNEMOSYNE" ]; then
 fi
 ```
 
-Inspect the target topic and node in `99 - Meta/mnemosyne-state/topics/<topic>.json` (or via `python3 "$MNEMOSYNE" status --topic "<topic>"`) to read its `unconditional_truth`, `motivated_discovery`, `claim`, `viz` (`affordance`, `kind`, `hook`), and any logged misconceptions.
+Inspect the target topic and node via `python3 "$MNEMOSYNE" status --topic "<topic>"` to read its `unconditional_truth`, `motivated_discovery`, `claim`, `viz` (`affordance`, `kind`, `hook`), and any logged misconceptions.
 
 ---
 

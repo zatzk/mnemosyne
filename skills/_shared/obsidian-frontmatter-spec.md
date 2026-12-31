@@ -5,7 +5,7 @@
 
 See [`skills/_shared/obsidian-conventions.md`](./obsidian-conventions.md) for the complete specification:
 1. **Vault Sanctuary & Loopback Air-Gap Law (`CON-03`, `SEC-ANKI-01`):**
-   - `05 - Fleeting/` (with the Omarchy QuickNote widget), `.git/`, and `.obsidian/` are strictly off-limits (`sys.exit(2)`).
+   - Private folders (`python3 scripts/mnemosyne.py where`), `.git/`, and `.obsidian/` are strictly off-limits (`sys.exit(2)`).
    - `sync-anki` permits only loopback URLs (`http://127.0.0.1:8765`, `localhost`, `::1`); any external URL terminates with Exit Code `2`.
 2. **Dedicated Mnemosyne Folder & Graduation (`Mnemosyne/`):**
    - `Mnemosyne/Inbox/`: Study Inbox managed via `mnemosyne.py inbox add` / `inbox list` and surfaced by `/coach` and `/learn`.
