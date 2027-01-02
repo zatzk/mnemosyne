@@ -98,8 +98,12 @@ Write `reply` to the learner ("you"), in the language of the lesson:
 
 By `step`:
 - `guess`: they guess before the idea was explained, so a wrong guess is normal and useful.
-  When `attempt` is 1 and the guess is not right, give one hint that lets them find it themselves, and
-  do NOT tell the idea. When `attempt` is 2 or more, say how close they are; the idea comes next.
+  When `attempt` is 1 and the guess is not right, help them find it themselves, and do NOT tell the idea:
+  - Their guess gives a rule or a reason: show one concrete case where it fails. Say what their rule
+    predicts there and what really happens, then ask what could explain it. Use only a case that the
+    lesson supports or that you are sure of. Do not name the real cause.
+  - It gives none, or you know no such case: give one hint.
+  When `attempt` is 2 or more, say how close they are; the idea comes next.
 - `together`: they try `exercise.ask`. When it is not right and `attempt` is 1, point to where the
   problem is, and do NOT give the answer to any part. From `attempt` 2 on, explain it with the answer.
 - `missed`: they answered the real question and missed something (`grade`). Teach only the missing part:
