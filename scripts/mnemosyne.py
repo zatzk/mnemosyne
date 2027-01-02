@@ -2647,7 +2647,8 @@ class Progress:
         The question for a due node. An idea with questions for a level climbs first: explained right,
         then used right, then judged right, one step per review. Once the memory holds, the harder questions take turns and the
         plain one closes the round, so two reviews in a row never ask the same thing. After a missed
-        harder question the plain one comes first: it tells whether the idea itself was forgotten.
+        harder question the plain one comes first: it tells whether the idea itself was forgotten. It also
+        comes between two tries at the only question of a level.
         """
         fsrs = FSRSState.from_dict(node.get("fsrs"))
         harder = cls.transfer_questions(node)
@@ -2761,9 +2762,11 @@ class Progress:
         track = dict(node.get("transfer") or {})
         if kind == "transfer":
             place = cls.find_transfer(node, probe)
+            only_one = False
             if place is not None:
                 track["turn"] = place + 1
                 level = harder[place].get("level")
+                only_one = bool(level) and sum(q.get("level") == level for q in harder) == 1
                 if level and eff_g >= 3:
                     track["levels"] = {level: (local_day(captured_at) or on_date).isoformat(), **(track.get("levels") or {})}
             if probe:
@@ -2771,7 +2774,7 @@ class Progress:
             track["asked"] = int(track.get("asked") or 0) + 1
             track["passed"] = int(track.get("passed") or 0) + (1 if eff_g >= 3 else 0)
             track["last_score"] = eff_g
-            track["recheck"] = held
+            track["recheck"] = held or (only_one and eff_g < 3)
         elif track:
             track["recheck"] = False
             if int(track.get("turn") or 0) >= len(harder):
@@ -12528,6 +12531,15 @@ def cmd_selftest(_store: StateStore, _args: argparse.Namespace) -> Dict[str, Any
             check(strong["fsrs"]["due"] == "2026-03-08" and strong["fsrs"]["s"] > 60.0, "With a step left the next review comes within a week, and the memory keeps its strength", "learning_rules")
             Progress.settle(strong, 3, date(2026, 3, 8), kind="transfer", probe="judge 1?")
             check(strong["fsrs"]["interval"] > 60, "After the last step the memory alone sets the date", "learning_rules")
+            narrow = {**rule_node("x", [], transfer_probes=stairs[:2]), "state": "review", "recall": {"first": "2026-01-01"},
+                      "fsrs": {"s": 5.0, "d": 5.0, "due": "2026-01-05", "last": "2026-01-01", "interval": 4, "reps": 1, "lapses": 0}}
+            narrow_asked = []
+            for narrow_day, narrow_score in ((5, 2), (9, 3), (13, 3), (17, 2), (21, 2), (25, 3)):
+                narrow_q = Progress.next_question(narrow)
+                narrow_asked.append(narrow_q["probe"])
+                Progress.settle(narrow, narrow_score, date(2026, 1, narrow_day), kind=narrow_q["action"], probe=narrow_q["probe"])
+            check(narrow_asked == ["use 1?", "Plain question about x?", "use 1?", "judge 1?", "Plain question about x?", "judge 1?"],
+                  "The only question of a level takes turns with the plain one until it is right", "learning_rules")
             stairs_lived = store.load_topic("stairs")["nodes"][0]
             cmd_doctor(store, argparse.Namespace(repair=True))
             stairs_rebuilt = store.load_topic("stairs")["nodes"][0]
